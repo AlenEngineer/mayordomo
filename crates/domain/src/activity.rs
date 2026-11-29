@@ -287,8 +287,16 @@ pub enum ActivityEvent {
     RemoveRow { plan: PlanId, activity: ActivityId },
     /// An acta approved the point: every activity it names except
     /// `returned`, which the board sent back to be corrected and brought
-    /// again as points of their own.
-    RecordApproval { of: ApprovalOf, acta: ActaNumber, returned: Vec<ActivityId> },
+    /// again as points of their own. With `amount` ("aprobado por B/."),
+    /// an activity the point names is approved with that budget.
+    RecordApproval {
+        of: ApprovalOf,
+        acta: ActaNumber,
+        returned: Vec<ActivityId>,
+        #[serde(default)]
+        #[ts(optional = nullable)]
+        amount: Option<Balboas>,
+    },
 }
 
 /// One step of the activities' history, as stored.
@@ -308,6 +316,8 @@ pub struct Approved {
     pub acta: ActaNumber,
     pub dates: ActivityDates,
     pub budget: Option<Balboas>,
+    /// The budget the office asked for, when the board approved another amount.
+    pub asked: Option<Balboas>,
 }
 
 /// "Vuelve a la junta": an approved activity whose dates or budget changed
@@ -392,8 +402,13 @@ impl Activities {
                 self.known(*activity)?;
                 self.plan_mut(*plan)?.rows.retain(|row| row != activity);
             }
-            ActivityEvent::RecordApproval { of, acta, returned } => {
+            ActivityEvent::RecordApproval { of, acta, returned, amount } => {
                 returned.iter().try_for_each(|id| self.known(*id).map(drop))?;
+                // A plan approved for another total says nothing of each row's share.
+                let amount = match of {
+                    ApprovalOf::Activity(_) => *amount,
+                    ApprovalOf::Plan(_) => None,
+                };
                 let named = match of {
                     ApprovalOf::Plan(plan) => self.plan(*plan).ok_or(ActivityError::UnknownPlan(*plan))?.rows.clone(),
                     ApprovalOf::Activity(activity) => vec![self.known(*activity)?.id],
@@ -402,8 +417,13 @@ impl Activities {
                     if returned.contains(&id) {
                         self.approvals.remove(&id);
                     } else {
-                        let Activity { dates, budget, .. } = self.known(id)?.clone();
-                        self.approvals.insert(id, Approved { acta: *acta, dates, budget });
+                        let Activity { dates, budget: asked, .. } = self.known(id)?.clone();
+                        let budget = amount.or(asked);
+                        if amount.is_some() {
+                            self.activities.iter_mut().filter(|a| a.id == id).for_each(|a| a.budget = budget);
+                        }
+                        let asked = amount.and(asked).filter(|asked| Some(*asked) != budget);
+                        self.approvals.insert(id, Approved { acta: *acta, dates, budget, asked });
                     }
                 }
             }
@@ -493,7 +513,7 @@ impl Activities {
             ActivityEvent::EditPlan { plan, period: _, columns: _ }
             | ActivityEvent::AddRow { plan, activity: _ }
             | ActivityEvent::RemoveRow { plan, activity: _ } => holds_plan(plan),
-            ActivityEvent::RecordApproval { of: _, acta: _, returned: _ } => May::of(charge, setup.catalog()).record_actas,
+            ActivityEvent::RecordApproval { of: _, acta: _, returned: _, amount: _ } => May::of(charge, setup.catalog()).record_actas,
         }
     }
 }
@@ -503,11 +523,15 @@ impl Activities {
 pub fn approvals(acta: &Acta, items: &[AgendaItem]) -> Vec<ActivityEvent> {
     acta.outcomes
         .iter()
-        .filter(|o| o.outcome == Outcome::Approved)
-        .filter_map(|o| Some((o, items.iter().find(|i| i.id == o.item)?)))
-        .flat_map(|(o, item)| {
+        .filter_map(|o| match o.outcome {
+            Outcome::Approved => Some((o, None)),
+            Outcome::ApprovedFor(amount) => Some((o, Some(amount))),
+            _ => None,
+        })
+        .filter_map(|(o, amount)| Some((o, amount, items.iter().find(|i| i.id == o.item)?)))
+        .flat_map(|(o, amount, item)| {
             let named = item.plan.map(ApprovalOf::Plan).into_iter().chain(item.activity.map(ApprovalOf::Activity));
-            named.map(|of| ActivityEvent::RecordApproval { of, acta: acta.number, returned: o.returned.clone() })
+            named.map(move |of| ActivityEvent::RecordApproval { of, acta: acta.number, returned: o.returned.clone(), amount })
         })
         .collect()
 }
@@ -559,7 +583,7 @@ fn check(setup: &Setup, recorded: &Recorded) -> Result<(), ActivityError> {
         ActivityEvent::EditPlan { plan: _, period: _, columns: _ }
         | ActivityEvent::AddRow { plan: _, activity: _ }
         | ActivityEvent::RemoveRow { plan: _, activity: _ }
-        | ActivityEvent::RecordApproval { of: _, acta: _, returned: _ } => Ok(()),
+        | ActivityEvent::RecordApproval { of: _, acta: _, returned: _, amount: _ } => Ok(()),
     }
 }
 
@@ -680,6 +704,11 @@ mod tests {
 
         /// The board approves `plan` in acta 2/2027, returning `returned`.
         fn approve(&mut self, plan: PlanId, returned: Vec<ActivityId>) {
+            self.decide(Some(plan), None, Outcome::Approved, returned);
+        }
+
+        /// Acta 2/2027 gives `outcome` to a point naming `plan` or `activity`.
+        fn decide(&mut self, plan: Option<PlanId>, activity: Option<ActivityId>, outcome: Outcome, returned: Vec<ActivityId>) {
             let point = AgendaItem {
                 id: ItemId(7),
                 section: SectionId("planes-de-departamentos".into()),
@@ -690,8 +719,8 @@ mod tests {
                 explanation: String::new(),
                 received_on: None,
                 scans: vec![],
-                activity: None,
-                plan: Some(plan),
+                activity,
+                plan,
                 source: None,
             };
             let acta = Acta {
@@ -704,7 +733,7 @@ mod tests {
                 closing_prayer_by: None,
                 previous: None,
                 attendance: vec![],
-                outcomes: vec![ItemOutcome { item: point.id, outcome: Outcome::Approved, votes: None, note: None, returned }],
+                outcomes: vec![ItemOutcome { item: point.id, outcome, votes: None, note: None, returned }],
                 free: vec![],
                 source: Source::Paper { typist: Actor::Developer, scans: vec![] },
             };
@@ -896,7 +925,7 @@ mod tests {
         let may = |church: &Church, actor: Actor, event: &ActivityEvent| church.activities.may_record(&church.setup, TODAY, &actor, event);
         let edit = ActivityEvent::EditPlan { plan, period: PlanPeriod::Year(2027), columns: vec![] };
         let add_row = ActivityEvent::AddRow { plan, activity: ActivityId(1) };
-        let approve = ActivityEvent::RecordApproval { of: ApprovalOf::Plan(plan), acta: ACTA, returned: vec![] };
+        let approve = ActivityEvent::RecordApproval { of: ApprovalOf::Plan(plan), acta: ACTA, returned: vec![], amount: None };
         let edit_camp = ActivityEvent::EditActivity { activity: ActivityId(1), value: camp() };
         let to_music = ActivityEvent::EditActivity { activity: ActivityId(1), value: NewActivity { office: "musica".into(), ..camp() } };
         for (case, actor, event, allowed) in [
@@ -926,9 +955,29 @@ mod tests {
         assert_eq!(refused(&mut church, obispo), ActivityError::UnknownOffice("obispo".into()));
         let gym = NewActivity { place: Some(PlaceRef::Church("gimnasio".into())), ..camp() };
         assert_eq!(refused(&mut church, ActivityEvent::AddActivity(gym)), ActivityError::UnknownPlace("gimnasio".into()));
-        let returned = ActivityEvent::RecordApproval { of: ApprovalOf::Plan(plan), acta: ACTA, returned: vec![ActivityId(9)] };
+        let returned = ActivityEvent::RecordApproval { of: ApprovalOf::Plan(plan), acta: ACTA, returned: vec![ActivityId(9)], amount: None };
         assert_eq!(refused(&mut church, returned), ActivityError::UnknownActivity(ActivityId(9)));
         assert_eq!(church.activities.approval(ActivityId(1)), None, "a refused approval approves nothing");
+    }
+
+    #[test]
+    fn an_activity_approved_for_another_amount_takes_the_boards_amount_and_keeps_what_was_asked() {
+        let mut church = Church::new();
+        church.youth_plan(vec![camp()]);
+        church.decide(None, Some(ActivityId(1)), Outcome::ApprovedFor(balboas("400").unwrap()), vec![]);
+        assert_eq!(church.activity(1).budget, balboas("400"), "the board's amount is the budget now");
+        let approved = church.activities.approval(ActivityId(1)).unwrap();
+        assert_eq!((approved.budget, approved.asked), (balboas("400"), balboas("480")));
+        assert_eq!(church.activities.back_to_board(), [], "approving another amount is not a change after approval");
+    }
+
+    #[test]
+    fn a_plan_approved_for_another_total_approves_its_rows_as_they_are() {
+        let mut church = Church::new();
+        let plan = church.youth_plan(vec![camp()]);
+        church.decide(Some(plan), None, Outcome::ApprovedFor(balboas("100").unwrap()), vec![]);
+        assert_eq!(church.activity(1).budget, balboas("480"));
+        assert_eq!(church.activities.approval(ActivityId(1)).map(|a| a.asked), Some(None));
     }
 
     #[test]
