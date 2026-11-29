@@ -6,4 +6,8 @@ import type { Balboas } from "./Balboas";
 /**
  * What the board approved of an activity, kept as it was then.
  */
-export type Approved = { acta: ActaNumber, dates: ActivityDates, budget: Balboas | null, };
+export type Approved = { acta: ActaNumber, dates: ActivityDates, budget: Balboas | null, 
+/**
+ * The budget the office asked for, when the board approved another amount.
+ */
+asked: Balboas | null, };
