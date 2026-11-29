@@ -1,18 +1,20 @@
-//! Meetings, agenda items, the church setup's history and the sessions of
-//! those signed in, in SQLite. Enums are stored as their serde names so the
+//! Meetings, agenda items, actas, the activities' history, scans, the
+//! church setup's history and the sessions of those signed in, in SQLite. Enums are stored as their serde names so the
 //! database reads the same as the API.
 
 use std::{fmt, str::FromStr};
 
 use domain::access::Person;
-use domain::agenda::{AgendaItem, ItemId, Meeting, MeetingId, MeetingState, NewItem, NewMeeting, Request};
+use domain::acta::{Acta, ActaHistory, ActaNumber, NumberChange, RecordedActa};
+use domain::activity::{ActivityEvent, ActivityId, PlanId, Recorded};
+use domain::agenda::{AgendaItem, ItemId, Meeting, MeetingDetails, MeetingId, MeetingState, NewItem, NewMeeting, Request};
 use domain::catalog::{AgendaSection, OfficeId};
-use domain::{Date, ScanId};
-use domain::setup::{Approval, Change, Entry, EntryId, NewEntry, Setup, SetupError, Vote};
+use domain::setup::{Approval, Change, Entry, EntryId, NewEntry, Setup, SetupError, Vote, VotingBody};
+use domain::{Actor, Date, ScanId, Source};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use sqlx::{
-    Row, SqlitePool,
+    Row, SqliteConnection, SqlitePool,
     sqlite::{SqliteConnectOptions, SqlitePoolOptions, SqliteRow},
 };
 
@@ -81,10 +83,81 @@ fn parse<T: DeserializeOwned>(text: String) -> Result<T> {
     serde_json::from_value(serde_json::Value::String(text)).map_err(|e| sqlx::Error::Decode(e.into()))
 }
 
+fn json<T: Serialize>(value: &T) -> String {
+    serde_json::to_string(value).expect("stored values serialize")
+}
+
+fn from_json<T: DeserializeOwned>(text: &str) -> Result<T> {
+    serde_json::from_str(text).map_err(|e| sqlx::Error::Decode(e.into()))
+}
+
+fn number_from(row: &SqliteRow) -> Result<Option<ActaNumber>> {
+    let (Some(body), Some(year), Some(n)) =
+        (row.try_get::<Option<String>, _>("acta_body")?, row.try_get::<Option<i64>, _>("acta_year")?, row.try_get::<Option<i64>, _>("acta_n")?)
+    else {
+        return Ok(None);
+    };
+    Ok(Some(ActaNumber { body: parse(body)?, year: year as u16, n: n as u32 }))
+}
+
+/// Why a write that checks what it read first wrote nothing.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Refused {
+    /// The meeting is no longer a draft.
+    AgendaClosed,
+    /// Another request wrote first: a newer acta version or activity event.
+    Stale,
+}
+
+/// A scan as stored.
+pub struct StoredScan {
+    pub media_type: String,
+    pub bytes: Vec<u8>,
+    pub by: Actor,
+}
+
+/// A scan ready to keep, already downscaled.
+pub struct NewScan {
+    pub media_type: &'static str,
+    pub bytes: Vec<u8>,
+    pub size: Option<(u32, u32)>,
+}
+
+/// One acta version to record, with the approvals it writes to the
+/// activities' history. All or nothing.
+pub struct ActaWrite<'a> {
+    /// The version the clerk corrected, 0 for a first acta.
+    pub after: u32,
+    pub acta: &'a Acta,
+    pub by: Actor,
+    /// The activities' last event id that `events` were worked out from.
+    pub activities_after: u32,
+    pub events: &'a [ActivityEvent],
+}
+
+/// Appends `events` after event `after`. The caller has checked that
+/// `after` is still the last one.
+async fn insert_events(conn: &mut SqliteConnection, after: u32, by: Actor, events: &[ActivityEvent]) -> Result<()> {
+    for (n, event) in events.iter().enumerate() {
+        sqlx::query("INSERT INTO activity_events (id, by_actor, event) VALUES (?, ?, ?)")
+            .bind(i64::from(after) + n as i64 + 1)
+            .bind(json(&by))
+            .bind(json(event))
+            .execute(&mut *conn)
+            .await?;
+    }
+    Ok(())
+}
+
+async fn latest_event(conn: &mut SqliteConnection) -> Result<u32> {
+    let latest: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(id), 0) FROM activity_events").fetch_one(conn).await?;
+    Ok(latest as u32)
+}
+
 /// What a point's slip asks beyond its section, title and presenter, as
 /// the `slip` column keeps it. A slip stored when it embedded its activity
-/// reads without it: activities are records of their own now, and none is
-/// stored yet.
+/// reads without one: activities are records of their own, named here by
+/// `activity_id`, a key the old embedded `activity` never used.
 #[derive(Serialize, Deserialize)]
 struct Slip {
     office: Option<OfficeId>,
@@ -92,13 +165,28 @@ struct Slip {
     explanation: String,
     received_on: Option<Date>,
     scans: Vec<ScanId>,
+    #[serde(default)]
+    activity_id: Option<ActivityId>,
+    #[serde(default)]
+    plan_id: Option<PlanId>,
+    #[serde(default)]
+    source: Option<Source>,
 }
 
 impl Slip {
     /// A point stored before slips: only its kind, read as a request.
     fn legacy(kind: &str) -> Result<Self> {
         let request = Request::from_legacy_kind(kind).ok_or_else(|| sqlx::Error::Decode(format!("unknown legacy kind {kind}").into()))?;
-        Ok(Self { office: None, request, explanation: String::new(), received_on: None, scans: Vec::new() })
+        Ok(Self {
+            office: None,
+            request,
+            explanation: String::new(),
+            received_on: None,
+            scans: Vec::new(),
+            activity_id: None,
+            plan_id: None,
+            source: None,
+        })
     }
 }
 
@@ -107,7 +195,7 @@ fn item_from(row: &SqliteRow) -> Result<AgendaItem> {
         Some(json) => serde_json::from_str(&json).map_err(|e| sqlx::Error::Decode(e.into()))?,
         None => Slip::legacy(row.try_get("legacy_kind")?)?,
     };
-    let Slip { office, request, explanation, received_on, scans } = slip;
+    let Slip { office, request, explanation, received_on, scans, activity_id, plan_id, source } = slip;
     Ok(AgendaItem {
         id: ItemId(row.try_get("id")?),
         section: domain::agenda::SectionId(row.try_get("section")?),
@@ -118,9 +206,9 @@ fn item_from(row: &SqliteRow) -> Result<AgendaItem> {
         explanation,
         received_on,
         scans,
-        activity: None,
-        plan: None,
-        source: None,
+        activity: activity_id,
+        plan: plan_id,
+        source,
     })
 }
 
@@ -225,15 +313,19 @@ impl Store {
     }
 
     pub async fn meeting(&self, id: MeetingId) -> Result<Option<Meeting>> {
-        let Some(row) = sqlx::query("SELECT id, date, kind, state, sections FROM meetings WHERE id = ?")
-            .bind(id.0)
-            .fetch_optional(&self.pool)
-            .await?
+        let Some(row) = sqlx::query(
+            "SELECT id, date, kind, state, sections, time, place, acta_body, acta_year, acta_n,
+                    EXISTS (SELECT 1 FROM meetings other WHERE other.id <> m.id AND other.acta_body = m.acta_body
+                            AND other.acta_year = m.acta_year AND other.acta_n = m.acta_n) AS duplicate_number
+             FROM meetings m WHERE id = ?",
+        )
+        .bind(id.0)
+        .fetch_optional(&self.pool)
+        .await?
         else {
             return Ok(None);
         };
-        let sections: Vec<AgendaSection> = serde_json::from_str(row.try_get("sections")?)
-            .map_err(|e| sqlx::Error::Decode(e.into()))?;
+        let sections: Vec<AgendaSection> = from_json(row.try_get("sections")?)?;
         let items = sqlx::query("SELECT * FROM items WHERE meeting_id = ? ORDER BY id")
             .bind(id.0)
             .fetch_all(&self.pool)
@@ -241,17 +333,250 @@ impl Store {
             .iter()
             .map(item_from)
             .collect::<Result<_>>()?;
+        let number_changes = sqlx::query("SELECT previous, now, by_actor, at FROM acta_number_changes WHERE meeting_id = ? ORDER BY id")
+            .bind(id.0)
+            .fetch_all(&self.pool)
+            .await?
+            .iter()
+            .map(|row| {
+                Ok(NumberChange {
+                    previous: from_json(row.try_get("previous")?)?,
+                    now: from_json(row.try_get("now")?)?,
+                    by: from_json(row.try_get("by_actor")?)?,
+                    at: row.try_get("at")?,
+                })
+            })
+            .collect::<Result<_>>()?;
         Ok(Some(Meeting {
             id,
             date: parse(row.try_get("date")?)?,
             kind: parse(row.try_get("kind")?)?,
             state: parse(row.try_get("state")?)?,
-            time: None,
-            place: None,
-            number: None,
+            time: row.try_get::<Option<String>, _>("time")?.map(parse).transpose()?,
+            place: row.try_get::<Option<String>, _>("place")?.as_deref().map(from_json).transpose()?,
+            number: number_from(&row)?,
+            number_changes,
+            duplicate_number: row.try_get("duplicate_number")?,
             sections,
             items,
         }))
+    }
+
+    /// Every acta number given so far, for `ActaNumber::next`.
+    pub async fn acta_numbers(&self) -> Result<Vec<ActaNumber>> {
+        sqlx::query("SELECT acta_body, acta_year, acta_n FROM meetings WHERE acta_n IS NOT NULL")
+            .fetch_all(&self.pool)
+            .await?
+            .iter()
+            .map(|row| Ok(number_from(row)?.expect("acta_n is set")))
+            .collect()
+    }
+
+    /// The last acta the paper book reached in `year`, as last written; 0 when nobody wrote it.
+    pub async fn last_on_paper(&self, body: VotingBody, year: u16) -> Result<u32> {
+        let last: Option<i64> = sqlx::query_scalar("SELECT last FROM acta_paper_starts WHERE body = ? AND year = ? ORDER BY id DESC LIMIT 1")
+            .bind(name(&body))
+            .bind(year)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(last.unwrap_or(0) as u32)
+    }
+
+    pub async fn set_last_on_paper(&self, body: VotingBody, year: u16, last: u32, by: Actor) -> Result<()> {
+        sqlx::query("INSERT INTO acta_paper_starts (body, year, last, by_actor) VALUES (?, ?, ?, ?)")
+            .bind(name(&body))
+            .bind(year)
+            .bind(last)
+            .bind(json(&by))
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Calls a draft: closes its agenda and gives it `number`. When that is
+    /// not the `offered` one, records who wrote it over. False when the
+    /// meeting was no longer a draft.
+    pub async fn call_meeting(&self, id: MeetingId, number: ActaNumber, offered: ActaNumber, by: Actor) -> Result<bool> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let done = sqlx::query("UPDATE meetings SET state = ?, acta_body = ?, acta_year = ?, acta_n = ? WHERE id = ? AND state = ?")
+            .bind(name(&MeetingState::Called))
+            .bind(name(&number.body))
+            .bind(number.year)
+            .bind(number.n)
+            .bind(id.0)
+            .bind(name(&MeetingState::Draft))
+            .execute(&mut *tx)
+            .await?;
+        if done.rows_affected() != 1 {
+            return Ok(false);
+        }
+        if number != offered {
+            insert_number_change(&mut tx, id, offered, number, by).await?;
+        }
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    /// Writes `now` over the meeting's number and records it. False when
+    /// the meeting has no number yet.
+    pub async fn renumber(&self, id: MeetingId, now: ActaNumber, by: Actor) -> Result<bool> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let Some(row) = sqlx::query("SELECT acta_body, acta_year, acta_n FROM meetings WHERE id = ?").bind(id.0).fetch_optional(&mut *tx).await?
+        else {
+            return Ok(false);
+        };
+        let Some(previous) = number_from(&row)? else {
+            return Ok(false);
+        };
+        if previous != now {
+            sqlx::query("UPDATE meetings SET acta_body = ?, acta_year = ?, acta_n = ? WHERE id = ?")
+                .bind(name(&now.body))
+                .bind(now.year)
+                .bind(now.n)
+                .bind(id.0)
+                .execute(&mut *tx)
+                .await?;
+            insert_number_change(&mut tx, id, previous, now, by).await?;
+        }
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    pub async fn set_details(&self, id: MeetingId, details: &MeetingDetails) -> Result<()> {
+        sqlx::query("UPDATE meetings SET time = ?, place = ? WHERE id = ?")
+            .bind(details.time.as_ref().map(name))
+            .bind(details.place.as_ref().map(json))
+            .bind(id.0)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Every version of the meeting's acta, oldest first.
+    pub async fn acta_versions(&self, meeting: MeetingId) -> Result<Vec<RecordedActa>> {
+        sqlx::query("SELECT version, acta, by_actor, at FROM acta_versions WHERE meeting_id = ? ORDER BY version")
+            .bind(meeting.0)
+            .fetch_all(&self.pool)
+            .await?
+            .iter()
+            .map(|row| {
+                Ok(RecordedActa {
+                    version: row.try_get::<i64, _>("version")? as u32,
+                    by: from_json(row.try_get("by_actor")?)?,
+                    at: row.try_get("at")?,
+                    acta: from_json(row.try_get("acta")?)?,
+                })
+            })
+            .collect()
+    }
+
+    /// Every meeting's acta with all its versions.
+    pub async fn actas(&self) -> Result<Vec<ActaHistory>> {
+        let rows = sqlx::query("SELECT meeting_id, acta FROM acta_versions ORDER BY meeting_id, version").fetch_all(&self.pool).await?;
+        let mut by_meeting: Vec<(i64, Vec<Acta>)> = Vec::new();
+        for row in &rows {
+            let meeting: i64 = row.try_get("meeting_id")?;
+            let acta = from_json(row.try_get("acta")?)?;
+            match by_meeting.last_mut() {
+                Some((last, versions)) if *last == meeting => versions.push(acta),
+                _ => by_meeting.push((meeting, vec![acta])),
+            }
+        }
+        Ok(by_meeting.into_iter().filter_map(|(_, versions)| ActaHistory::from_versions(versions)).collect())
+    }
+
+    /// Records an acta version, marks the meeting held, and appends the
+    /// approvals it writes, all at once. A meeting with no number yet takes
+    /// the acta's. Refused as stale when another version or another
+    /// activity event was written first.
+    pub async fn record_acta(&self, write: ActaWrite<'_>) -> Result<std::result::Result<RecordedActa, Refused>> {
+        let ActaWrite { after, acta, by, activities_after, events } = write;
+        let meeting = acta.meeting;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let latest: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(version), 0) FROM acta_versions WHERE meeting_id = ?")
+            .bind(meeting.0)
+            .fetch_one(&mut *tx)
+            .await?;
+        if latest != i64::from(after) || (!events.is_empty() && latest_event(&mut tx).await? != activities_after) {
+            return Ok(Err(Refused::Stale));
+        }
+        sqlx::query(
+            "UPDATE meetings SET state = ?, acta_body = COALESCE(acta_body, ?), acta_year = COALESCE(acta_year, ?),
+                                 acta_n = COALESCE(acta_n, ?) WHERE id = ?",
+        )
+        .bind(name(&MeetingState::Held))
+        .bind(name(&acta.number.body))
+        .bind(acta.number.year)
+        .bind(acta.number.n)
+        .bind(meeting.0)
+        .execute(&mut *tx)
+        .await?;
+        let version = after + 1;
+        let at: String = sqlx::query_scalar("INSERT INTO acta_versions (meeting_id, version, acta, by_actor) VALUES (?, ?, ?, ?) RETURNING at")
+            .bind(meeting.0)
+            .bind(version)
+            .bind(json(acta))
+            .bind(json(&by))
+            .fetch_one(&mut *tx)
+            .await?;
+        insert_events(&mut tx, activities_after, by, events).await?;
+        tx.commit().await?;
+        Ok(Ok(RecordedActa { version, by, at, acta: acta.clone() }))
+    }
+
+    /// The activities' whole history, oldest first. Event ids run 1, 2, 3
+    /// ..., so its length is the last id.
+    pub async fn activity_events(&self) -> Result<Vec<Recorded>> {
+        sqlx::query("SELECT by_actor, event, at FROM activity_events ORDER BY id")
+            .fetch_all(&self.pool)
+            .await?
+            .iter()
+            .map(|row| Ok(Recorded { at: row.try_get("at")?, by: from_json(row.try_get("by_actor")?)?, event: from_json(row.try_get("event")?)? }))
+            .collect()
+    }
+
+    /// Appends `events` only while event `after` is still the last one.
+    pub async fn append_activity_events(&self, after: u32, by: Actor, events: &[ActivityEvent]) -> Result<bool> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        if latest_event(&mut tx).await? != after {
+            return Ok(false);
+        }
+        insert_events(&mut tx, after, by, events).await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    /// Keeps a scan, once per content: the same bytes again return the first id.
+    pub async fn add_scan(&self, scan: &NewScan, by: Actor) -> Result<ScanId> {
+        let hash = Sha256::digest(&scan.bytes).to_vec();
+        sqlx::query("INSERT OR IGNORE INTO scans (media_type, bytes, sha256, width, height, by_actor) VALUES (?, ?, ?, ?, ?, ?)")
+            .bind(scan.media_type)
+            .bind(&scan.bytes)
+            .bind(&hash)
+            .bind(scan.size.map(|(w, _)| w))
+            .bind(scan.size.map(|(_, h)| h))
+            .bind(json(&by))
+            .execute(&self.pool)
+            .await?;
+        let id: i64 = sqlx::query_scalar("SELECT id FROM scans WHERE sha256 = ?").bind(&hash).fetch_one(&self.pool).await?;
+        Ok(ScanId(id as u32))
+    }
+
+    pub async fn scan(&self, id: ScanId) -> Result<Option<StoredScan>> {
+        let row = sqlx::query("SELECT media_type, bytes, by_actor FROM scans WHERE id = ?").bind(id.0).fetch_optional(&self.pool).await?;
+        row.map(|row| Ok(StoredScan { media_type: row.try_get("media_type")?, bytes: row.try_get("bytes")?, by: from_json(row.try_get("by_actor")?)? }))
+            .transpose()
+    }
+
+    /// The first of `ids` that names no scan.
+    pub async fn missing_scan(&self, ids: &[ScanId]) -> Result<Option<ScanId>> {
+        for id in ids {
+            let found: Option<i64> = sqlx::query_scalar("SELECT id FROM scans WHERE id = ?").bind(id.0).fetch_optional(&self.pool).await?;
+            if found.is_none() {
+                return Ok(Some(*id));
+            }
+        }
+        Ok(None)
     }
 
     pub async fn create_meeting(&self, new: &NewMeeting, sections: &[AgendaSection]) -> Result<MeetingId> {
@@ -279,16 +604,33 @@ impl Store {
         Ok(done.rows_affected() == 1)
     }
 
-    /// Adds an item only while the meeting is still a draft. None when the
-    /// agenda closed in the meantime.
-    pub async fn add_item(&self, meeting: MeetingId, item: &NewItem) -> Result<Option<ItemId>> {
+    /// Adds an item only while the meeting is still a draft, with
+    /// `activity`, the event that records the activity on its slip's back,
+    /// appended after event `after` in the same write.
+    pub async fn add_item(
+        &self,
+        meeting: MeetingId,
+        item: &NewItem,
+        source: &Source,
+        activity: Option<(u32, Actor, &ActivityEvent)>,
+    ) -> Result<std::result::Result<ItemId, Refused>> {
         let slip = Slip {
             office: item.office.clone(),
             request: item.request,
             explanation: item.explanation.trim().to_owned(),
             received_on: item.received_on,
             scans: item.scans.clone(),
+            activity_id: item.activity,
+            plan_id: item.plan,
+            source: Some(source.clone()),
         };
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        if let Some((after, by, event)) = activity {
+            if latest_event(&mut tx).await? != after {
+                return Ok(Err(Refused::Stale));
+            }
+            insert_events(&mut tx, after, by, std::slice::from_ref(event)).await?;
+        }
         let done = sqlx::query(
             "INSERT INTO items (meeting_id, section, title, presenter, slip)
              SELECT ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM meetings WHERE id = ? AND state = ?)",
@@ -297,12 +639,17 @@ impl Store {
         .bind(&item.section.0)
         .bind(item.title.trim())
         .bind(item.presenter.as_deref().map(str::trim).filter(|p| !p.is_empty()))
-        .bind(serde_json::to_string(&slip).expect("a slip serializes"))
+        .bind(json(&slip))
         .bind(meeting.0)
         .bind(name(&MeetingState::Draft))
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
-        Ok((done.rows_affected() == 1).then(|| ItemId(done.last_insert_rowid())))
+        if done.rows_affected() != 1 {
+            return Ok(Err(Refused::AgendaClosed));
+        }
+        let id = ItemId(done.last_insert_rowid());
+        tx.commit().await?;
+        Ok(Ok(id))
     }
 
     /// Removes an item while the meeting is still a draft.
@@ -358,6 +705,17 @@ impl Store {
             .fetch_optional(&self.pool)
             .await
     }
+}
+
+async fn insert_number_change(conn: &mut SqliteConnection, id: MeetingId, previous: ActaNumber, now: ActaNumber, by: Actor) -> Result<()> {
+    sqlx::query("INSERT INTO acta_number_changes (meeting_id, previous, now, by_actor) VALUES (?, ?, ?, ?)")
+        .bind(id.0)
+        .bind(json(&previous))
+        .bind(json(&now))
+        .bind(json(&by))
+        .execute(conn)
+        .await?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -457,6 +815,28 @@ pub mod tests {
     }
 
     #[tokio::test]
+    async fn acta_versions_and_the_activities_history_cannot_be_rewritten() {
+        let store = Store::open("sqlite::memory:").await.unwrap();
+        sqlx::raw_sql(
+            "INSERT INTO meetings (date, kind, state, sections) VALUES ('2026-12-06', 'regular', 'held', '[]');
+             INSERT INTO acta_versions (meeting_id, version, acta, by_actor) VALUES (1, 1, '{}', '\"developer\"');
+             INSERT INTO activity_events (id, by_actor, event) VALUES (1, '\"developer\"', '{}');",
+        )
+        .execute(&store.pool)
+        .await
+        .unwrap();
+        for (sql, reason) in [
+            ("UPDATE acta_versions SET acta = '[]'", "acta versions are append-only"),
+            ("DELETE FROM acta_versions", "acta versions are append-only"),
+            ("UPDATE activity_events SET event = '[]'", "the activities history is append-only"),
+            ("DELETE FROM activity_events", "the activities history is append-only"),
+        ] {
+            let err = sqlx::query(sql).execute(&store.pool).await.expect_err(sql).to_string();
+            assert!(err.contains(reason), "{sql}: {err}");
+        }
+    }
+
+    #[tokio::test]
     async fn the_setup_history_cannot_be_rewritten() {
         let store = Store::open("sqlite::memory:").await.unwrap();
         let refused = |sql: &'static str| {
@@ -480,18 +860,52 @@ pub mod tests {
         assert_eq!(history[0].change.church.as_deref(), Some("Iglesia"));
     }
 
-    #[tokio::test]
-    async fn points_stored_before_slips_read_their_kind_as_a_request() {
-        let database = TempDatabase::new("legacy-points");
-        let before = std::env::temp_dir().join(format!("mayordomo-migrations-before-slips-{}", std::process::id()));
+    /// A database migrated only through `migrations`, as an older build left it.
+    async fn migrated_through(database: &TempDatabase, name: &str, migrations: &[&str]) -> SqlitePool {
+        let before = std::env::temp_dir().join(format!("mayordomo-migrations-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&before).unwrap();
-        for file in ["0001_meetings.sql", "0002_setup_history.sql", "0003_sessions.sql"] {
+        for file in migrations {
             std::fs::copy(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations").join(file), before.join(file)).unwrap();
         }
         let options = SqliteConnectOptions::from_str(&database.url()).unwrap().create_if_missing(true);
         let pool = SqlitePool::connect_with(options).await.unwrap();
         sqlx::migrate::Migrator::new(before.as_path()).await.unwrap().run(&pool).await.unwrap();
         std::fs::remove_dir_all(&before).unwrap();
+        pool
+    }
+
+    #[tokio::test]
+    async fn meetings_called_before_acta_numbers_take_them_in_date_order_each_year() {
+        let database = TempDatabase::new("numbers-backfill");
+        let migrations = ["0001_meetings.sql", "0002_setup_history.sql", "0003_sessions.sql", "0004_point_slips.sql"];
+        let pool = migrated_through(&database, "before-numbers", &migrations).await;
+        sqlx::raw_sql(
+            "INSERT INTO meetings (date, kind, state, sections) VALUES
+                 ('2026-12-06', 'regular', 'held', '[]'), ('2026-11-01', 'regular', 'held', '[]'),
+                 ('2027-01-10', 'regular', 'called', '[]'), ('2026-12-20', 'regular', 'draft', '[]');
+             INSERT INTO items (meeting_id, section, title, presenter, slip) VALUES
+                 (1, 'finanzas', 'Informe', NULL,
+                  '{\"office\":\"tesorero\",\"request\":\"accept_report\",\"explanation\":\"\",\"received_on\":null,\"scans\":[]}');",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+
+        let store = Store::open(&database.url()).await.unwrap();
+        let mut numbers = Vec::new();
+        for id in 1..=4 {
+            numbers.push(store.meeting(MeetingId(id)).await.unwrap().unwrap().number.map(|n| (n.year, n.n)));
+        }
+        assert_eq!(numbers, [Some((2026, 2)), Some((2026, 1)), Some((2027, 1)), None]);
+        let point = &store.meeting(MeetingId(1)).await.unwrap().unwrap().items[0];
+        assert_eq!((point.request, point.activity, &point.source), (Request::AcceptReport, None, &None));
+    }
+
+    #[tokio::test]
+    async fn points_stored_before_slips_read_their_kind_as_a_request() {
+        let database = TempDatabase::new("legacy-points");
+        let pool = migrated_through(&database, "before-slips", &["0001_meetings.sql", "0002_setup_history.sql", "0003_sessions.sql"]).await;
         sqlx::raw_sql(
             "INSERT INTO meetings (date, kind, state, sections) VALUES ('2026-12-06', 'regular', 'draft', '[]');
              INSERT INTO items (meeting_id, section, title, kind, status, presenter) VALUES

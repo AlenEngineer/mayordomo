@@ -1,8 +1,8 @@
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-use crate::acta::ActaNumber;
-use crate::activity::{ActivityId, PlanId};
+use crate::acta::{ActaNumber, NumberChange};
+use crate::activity::{ActivityId, NewActivity, PlanId};
 use crate::catalog::{AgendaSection, OfficeId};
 use crate::schedule::{PlaceId, ServiceTime};
 use crate::setup::Setup;
@@ -35,8 +35,15 @@ pub struct Meeting {
     pub state: MeetingState,
     pub time: Option<ServiceTime>,
     pub place: Option<PlaceRef>,
-    /// Given when the meeting is called, from `ActaNumber::next`.
+    /// Given when the meeting is called: `ActaNumber::next`, or the number
+    /// whoever called it wrote instead.
     pub number: Option<ActaNumber>,
+    /// Every time the number was written over, oldest first.
+    #[serde(default)]
+    pub number_changes: Vec<NumberChange>,
+    /// Another meeting has the same number. Flagged, never refused.
+    #[serde(default)]
+    pub duplicate_number: bool,
     /// Copied from the catalog's board agenda when the meeting is created,
     /// so later catalog changes do not rewrite past agendas.
     pub sections: Vec<AgendaSection>,
@@ -162,6 +169,33 @@ pub struct NewItem {
     pub plan: Option<PlanId>,
 }
 
+/// A point as the first elder enters it: the slip, the activity on its
+/// back when that activity is not recorded yet, and the slip's own pages
+/// when it came on paper. The point's `source` is Paper with those pages
+/// and whoever typed it, or InApp by whoever entered it.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct NewPoint {
+    #[serde(flatten)]
+    pub item: NewItem,
+    /// Recorded for the point's office and linked, instead of `item.activity`.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub new_activity: Option<NewActivity>,
+    /// The pages of the paper slip.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub paper: Option<Vec<ScanId>>,
+}
+
+/// When and where a meeting is. Details: they change in any state.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct MeetingDetails {
+    pub time: Option<ServiceTime>,
+    pub place: Option<PlaceRef>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AgendaError {
     BadDate(String),
@@ -169,6 +203,12 @@ pub enum AgendaError {
     UnknownSection(String),
     UnknownOffice(OfficeId),
     UnknownScan(ScanId),
+    UnknownPlace(PlaceId),
+    /// A point names an activity and brings a new one too.
+    TwoActivities,
+    /// Only a called or held meeting has a number to change.
+    NotCalled,
+    NumberZero,
     /// Items can only be added while the meeting is a draft.
     AgendaClosed,
     AlreadyHeld,
@@ -182,8 +222,22 @@ impl std::fmt::Display for AgendaError {
             Self::UnknownSection(s) => write!(f, "this meeting has no section {s}"),
             Self::UnknownOffice(o) => write!(f, "the church has no office {}", o.0),
             Self::UnknownScan(s) => write!(f, "there is no scan {}", s.0),
+            Self::UnknownPlace(p) => write!(f, "the church has no place {}", p.0),
+            Self::TwoActivities => write!(f, "a point names one activity: an existing one or a new one, not both"),
+            Self::NotCalled => write!(f, "the meeting gets its acta number when it is called"),
+            Self::NumberZero => write!(f, "acta numbers start at 1"),
             Self::AgendaClosed => write!(f, "the agenda is closed; items can only be added to a draft"),
             Self::AlreadyHeld => write!(f, "the meeting was already held"),
+        }
+    }
+}
+
+impl MeetingDetails {
+    /// Refuses only a church place that does not exist.
+    pub fn check(&self, setup: &Setup) -> Result<(), AgendaError> {
+        match &self.place {
+            Some(PlaceRef::Church(id)) if !setup.places().iter().any(|p| p.id == *id) => Err(AgendaError::UnknownPlace(id.clone())),
+            _ => Ok(()),
         }
     }
 }
@@ -247,6 +301,8 @@ mod tests {
             time: None,
             place: None,
             number: None,
+            number_changes: vec![],
+            duplicate_number: false,
             sections: vec![AgendaSection { id: SectionId("finanzas".into()), title: "Finanzas".into(), page: None }],
             items: vec![],
         }

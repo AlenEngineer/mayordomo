@@ -17,13 +17,13 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use crate::access::May;
-use crate::acta::{Acta, ActaNumber, Outcome};
-use crate::agenda::{AgendaItem, PlaceRef};
+use crate::acta::{Acta, ActaNumber, ItemOutcome, Outcome};
+use crate::agenda::{AgendaItem, ItemId, PlaceRef};
 use crate::catalog::OfficeId;
 use crate::roster::holds;
 use crate::schedule::{PlaceId, ServiceTime};
 use crate::setup::Setup;
-use crate::{Actor, Balboas, ChargeId, Date, church_year};
+use crate::{Actor, Balboas, Charge, ChargeId, Date, church_year};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, TS)]
 #[ts(export)]
@@ -375,7 +375,7 @@ impl Activities {
     fn then(&mut self, event: &ActivityEvent) -> Result<(), ActivityError> {
         match event {
             ActivityEvent::AddActivity(new) => {
-                let id = ActivityId(self.activities.len() as u32 + 1);
+                let id = self.next_activity();
                 self.activities.push(new.recorded(id));
             }
             ActivityEvent::EditActivity { activity, value } => {
@@ -429,6 +429,11 @@ impl Activities {
             }
         }
         Ok(())
+    }
+
+    /// The id the next `AddActivity` gives.
+    pub fn next_activity(&self) -> ActivityId {
+        ActivityId(self.activities.len() as u32 + 1)
     }
 
     fn known(&self, id: ActivityId) -> Result<&Activity, ActivityError> {
@@ -493,14 +498,14 @@ impl Activities {
     /// record anything. A charge serving today in the office that holds an
     /// activity or a plan, or in a variant of it, may add and edit it.
     /// Whoever records actas records the board's approvals. A charge that
-    /// does not serve today may record nothing. This function is the whole rule.
+    /// does not serve today may record nothing. With `may_transcribe`, this
+    /// is the whole rule.
     pub fn may_record(&self, setup: &Setup, today: Date, actor: &Actor, event: &ActivityEvent) -> bool {
         let id = match actor {
             Actor::Developer => return true,
             Actor::Charge(id) => *id,
         };
-        let year = church_year(today, setup.year_starts());
-        let Some(charge) = setup.charges().iter().find(|c| c.id == id && c.serves_in(year, setup.charges())) else {
+        let Some(charge) = serving(setup, today, id) else {
             return false;
         };
         let in_office = |office: &OfficeId| holds(setup, charge, office);
@@ -516,6 +521,67 @@ impl Activities {
             ActivityEvent::RecordApproval { of: _, acta: _, returned: _, amount: _ } => May::of(charge, setup.catalog()).record_actas,
         }
     }
+
+    /// Whether `actor` may add, for any office, the activity on the back
+    /// of a point slip it is typing in. Whoever runs the board types the
+    /// slips; later edits stay with the office.
+    pub fn may_transcribe(setup: &Setup, today: Date, actor: &Actor) -> bool {
+        match actor {
+            Actor::Developer => true,
+            Actor::Charge(id) => serving(setup, today, *id).is_some_and(|c| May::of(c, setup.catalog()).run_board),
+        }
+    }
+
+    /// The activities and plans of the offices `visible` lets through, with
+    /// `latest`, the last event id, for the next event's `after`.
+    pub fn view(&self, latest: u32, visible: impl Fn(&OfficeId) -> bool) -> ActivitiesView {
+        let shown = |id: &ActivityId| self.activity(*id).is_some_and(|a| visible(&a.office));
+        ActivitiesView {
+            latest,
+            activities: self
+                .activities
+                .iter()
+                .filter(|a| visible(&a.office))
+                .map(|a| ActivityState { activity: a.clone(), approval: self.approval(a.id).cloned() })
+                .collect(),
+            plans: self.plans.iter().filter(|p| visible(&p.office)).cloned().collect(),
+            back_to_board: self.back_to_board().into_iter().filter(|b| shown(&b.activity)).collect(),
+        }
+    }
+}
+
+fn serving(setup: &Setup, today: Date, id: ChargeId) -> Option<&Charge> {
+    let year = church_year(today, setup.year_starts());
+    setup.charges().iter().find(|c| c.id == id && c.serves_in(year, setup.charges()))
+}
+
+/// One event to record, after the last one the writer saw.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, TS)]
+#[ts(export)]
+pub struct NewActivityEvent {
+    /// `ActivitiesView::latest` as the writer read it.
+    pub after: u32,
+    pub event: ActivityEvent,
+}
+
+/// What `GET /api/activities` serves.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[ts(export)]
+pub struct ActivitiesView {
+    pub latest: u32,
+    pub activities: Vec<ActivityState>,
+    pub plans: Vec<OfficePlan>,
+    /// "Vuelve a la junta", for the activities shown.
+    pub back_to_board: Vec<BackToBoard>,
+}
+
+/// An activity with what the board last approved of it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[ts(export)]
+pub struct ActivityState {
+    #[serde(flatten)]
+    pub activity: Activity,
+    pub approval: Option<Approved>,
 }
 
 /// The approvals `acta` records: one for each point it approves that names
@@ -523,17 +589,52 @@ impl Activities {
 pub fn approvals(acta: &Acta, items: &[AgendaItem]) -> Vec<ActivityEvent> {
     acta.outcomes
         .iter()
-        .filter_map(|o| match o.outcome {
-            Outcome::Approved => Some((o, None)),
-            Outcome::ApprovedFor(amount) => Some((o, Some(amount))),
-            _ => None,
-        })
-        .filter_map(|(o, amount)| Some((o, amount, items.iter().find(|i| i.id == o.item)?)))
-        .flat_map(|(o, amount, item)| {
-            let named = item.plan.map(ApprovalOf::Plan).into_iter().chain(item.activity.map(ApprovalOf::Activity));
-            named.map(move |of| ActivityEvent::RecordApproval { of, acta: acta.number, returned: o.returned.clone(), amount })
-        })
+        .filter(|o| approves(o))
+        .filter_map(|o| Some((o, items.iter().find(|i| i.id == o.item)?)))
+        .flat_map(|(o, item)| approval_events(acta.number, item, o))
         .collect()
+}
+
+/// The approvals a correction changes, from `previous` to `now`: those of
+/// each point whose approval or returned rows differ, and for a point
+/// `previous` approved and `now` does not, its withdrawal, every activity
+/// it names returned. A point approved alike in both records nothing, so
+/// its snapshot of dates and budget stays and "vuelve a la junta" still shows.
+pub fn approvals_after_correction(previous: &Acta, now: &Acta, items: &[AgendaItem], activities: &Activities) -> Vec<ActivityEvent> {
+    let approved = |acta: &Acta, item: ItemId| acta.outcomes.iter().find(|o| o.item == item).filter(|o| approves(o)).cloned();
+    let mut events = Vec::new();
+    for item in items {
+        match (approved(previous, item.id), approved(now, item.id)) {
+            (Some(before), Some(after)) if before.outcome == after.outcome && before.returned == after.returned => {}
+            (_, Some(after)) => events.extend(approval_events(now.number, item, &after)),
+            (Some(_), None) => events.extend(named(item).map(|of| {
+                let returned = match of {
+                    ApprovalOf::Plan(plan) => activities.plan(plan).map_or_else(Vec::new, |p| p.rows.clone()),
+                    ApprovalOf::Activity(activity) => vec![activity],
+                };
+                ActivityEvent::RecordApproval { of, acta: now.number, returned, amount: None }
+            })),
+            (None, None) => {}
+        }
+    }
+    events
+}
+
+fn approves(o: &ItemOutcome) -> bool {
+    matches!(o.outcome, Outcome::Approved | Outcome::ApprovedFor(_))
+}
+
+fn named(item: &AgendaItem) -> impl Iterator<Item = ApprovalOf> + use<> {
+    item.plan.map(ApprovalOf::Plan).into_iter().chain(item.activity.map(ApprovalOf::Activity))
+}
+
+fn approval_events(acta: ActaNumber, item: &AgendaItem, o: &ItemOutcome) -> impl Iterator<Item = ActivityEvent> + use<> {
+    let amount = match o.outcome {
+        Outcome::ApprovedFor(amount) => Some(amount),
+        _ => None,
+    };
+    let returned = o.returned.clone();
+    named(item).map(move |of| ActivityEvent::RecordApproval { of, acta, returned: returned.clone(), amount })
 }
 
 fn once(columns: &[PlanColumn]) -> Vec<PlanColumn> {
@@ -709,37 +810,20 @@ mod tests {
 
         /// Acta 2/2027 gives `outcome` to a point naming `plan` or `activity`.
         fn decide(&mut self, plan: Option<PlanId>, activity: Option<ActivityId>, outcome: Outcome, returned: Vec<ActivityId>) {
-            let point = AgendaItem {
-                id: ItemId(7),
-                section: SectionId("planes-de-departamentos".into()),
-                office: Some(YOUTH.into()),
-                title: "Plan anual 2027".into(),
-                presenter: None,
-                request: Request::ApprovePlan,
-                explanation: String::new(),
-                received_on: None,
-                scans: vec![],
-                activity,
-                plan,
-                source: None,
-            };
-            let acta = Acta {
-                meeting: MeetingId(1),
-                number: ACTA,
-                presided: Presider::Pastor,
-                started_at: None,
-                ended_at: None,
-                devotional_by: None,
-                closing_prayer_by: None,
-                previous: None,
-                attendance: vec![],
-                outcomes: vec![ItemOutcome { item: point.id, outcome, votes: None, note: None, returned }],
-                free: vec![],
-                source: Source::Paper { typist: Actor::Developer, scans: vec![] },
-            };
-            for event in approvals(&acta, &[point]) {
+            let point = point(plan, activity);
+            for event in approvals(&acta(outcome, returned), &[point]) {
                 self.by(ANA, event);
             }
+        }
+
+        /// The clerk corrects acta 2/2027 from `before` to `after` for a
+        /// point naming `plan`.
+        fn correct(&mut self, plan: PlanId, before: Outcome, after: Outcome) -> Vec<ActivityEvent> {
+            let events = approvals_after_correction(&acta(before, vec![]), &acta(after, vec![]), &[point(Some(plan), None)], &self.activities);
+            for event in events.clone() {
+                self.by(ANA, event);
+            }
+            events
         }
 
         fn activity(&self, id: u32) -> &Activity {
@@ -785,6 +869,72 @@ mod tests {
             };
             change(&mut value);
             self.by(MARTA, ActivityEvent::EditActivity { activity: ActivityId(id), value });
+        }
+    }
+
+    fn point(plan: Option<PlanId>, activity: Option<ActivityId>) -> AgendaItem {
+        AgendaItem {
+            id: ItemId(7),
+            section: SectionId("planes-de-departamentos".into()),
+            office: Some(YOUTH.into()),
+            title: "Plan anual 2027".into(),
+            presenter: None,
+            request: Request::ApprovePlan,
+            explanation: String::new(),
+            received_on: None,
+            scans: vec![],
+            activity,
+            plan,
+            source: None,
+        }
+    }
+
+    /// Acta 2/2027, giving point 7 `outcome`.
+    fn acta(outcome: Outcome, returned: Vec<ActivityId>) -> Acta {
+        Acta {
+            meeting: MeetingId(1),
+            number: ACTA,
+            presided: Presider::Pastor,
+            started_at: None,
+            ended_at: None,
+            devotional_by: None,
+            closing_prayer_by: None,
+            previous: None,
+            attendance: vec![],
+            outcomes: vec![ItemOutcome { item: ItemId(7), outcome, votes: None, note: None, returned }],
+            free: vec![],
+            source: Source::Paper { typist: Actor::Developer, scans: vec![] },
+        }
+    }
+
+    #[test]
+    fn a_correction_that_no_longer_approves_a_plan_withdraws_its_rows_approval() {
+        let mut church = Church::new();
+        let plan = church.youth_plan(vec![camp(), new("Vigilia", ActivityDates::Day(day("2027-03-20")))]);
+        church.approve(plan, vec![]);
+        church.correct(plan, Outcome::Approved, Outcome::Postponed);
+        assert_eq!((church.activities.approval(ActivityId(1)), church.activities.approval(ActivityId(2))), (None, None));
+        assert_eq!(church.activities.calendar(day("2027-01-01"), day("2027-12-31")), []);
+        church.correct(plan, Outcome::Postponed, Outcome::Approved);
+        assert!(church.activities.approval(ActivityId(1)).is_some(), "approved again by the next correction");
+    }
+
+    #[test]
+    fn a_correction_that_keeps_an_approval_records_nothing_so_the_back_to_board_notice_stays() {
+        let mut church = Church::new();
+        let plan = church.youth_plan(vec![camp()]);
+        church.approve(plan, vec![]);
+        church.edit(1, |a| a.budget = balboas("600"));
+        assert_eq!(church.correct(plan, Outcome::Approved, Outcome::Approved), []);
+        assert_eq!(church.activities.back_to_board().len(), 1);
+    }
+
+    #[test]
+    fn only_whoever_runs_the_board_types_a_slips_activity_for_another_office() {
+        let setup = setup();
+        assert!(Activities::may_transcribe(&setup, TODAY, &Actor::Developer));
+        for charge in [MARTA, ANA] {
+            assert!(!Activities::may_transcribe(&setup, TODAY, &Actor::Charge(charge)), "{charge:?} does not run the board");
         }
     }
 

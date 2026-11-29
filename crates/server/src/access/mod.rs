@@ -5,11 +5,16 @@
 //! cookie. What they may do comes from the charges that serve today, read
 //! again from the setup on every request. `App` keeps its parts private to
 //! this module, and every operation on the church's data is a method of the
-//! `Can<P>` whose permission it needs (`setup.rs`, `board.rs`). So no route
-//! reaches the data without the check, or through a permission that does
-//! not allow it.
+//! `Can<P>` whose permission it needs (`setup.rs`, `board.rs`, `actas.rs`,
+//! `activities.rs`, `scans.rs`). So no route reaches the data without the
+//! check, or through a permission that does not allow it. Whatever is
+//! recorded names the viewer's charge that the permission came from, never
+//! one the client picks.
 
+mod actas;
+mod activities;
 mod board;
+mod scans;
 mod setup;
 mod sign_in;
 mod workos;
@@ -20,14 +25,17 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::{extract::FromRequestParts, http::request::Parts};
 use domain::{
-    ChargeId, Date,
-    access::{May, Viewer},
+    Actor, ChargeId, Date,
+    access::{May, Viewer, is_developer},
+    acta::ActaError,
+    activity::{Activities, ActivityError},
     agenda::AgendaError,
     setup::{Setup, SetupError},
 };
 
 use crate::store::{RecordError, Store};
 
+pub use scans::{MAX_UPLOAD, ScanError};
 pub use sign_in::routes as sign_in_routes;
 pub use workos::WorkosError;
 
@@ -86,7 +94,7 @@ impl FromRequestParts<AppState> for FirstSetup {
     type Rejection = ApiError;
 
     async fn from_request_parts(parts: &mut Parts, app: &AppState) -> Result<Self, ApiError> {
-        let Signed { viewer, setup } = signed(parts, app).await?;
+        let Signed { viewer, setup, .. } = signed(parts, app).await?;
         if setup.is_some() {
             return Err(ApiError::Setup(SetupError::Stale));
         }
@@ -105,7 +113,33 @@ pub struct Can<P> {
     /// The setup this request's permissions were read from. Operations
     /// reuse it, so a request replays the history once.
     setup: Setup,
+    viewer: Viewer,
+    developer: bool,
+    today: Date,
     _may: PhantomData<fn() -> P>,
+}
+
+impl<P> Can<P> {
+    /// Who the viewer acts as when `may` lets them: the first of their
+    /// desks it lets through, else the developer. The client never picks.
+    fn actor(&self, may: impl Fn(&Actor) -> bool) -> Option<Actor> {
+        let desks = self.viewer.desks.iter().map(|d| Actor::Charge(d.charge.id));
+        desks.chain(self.developer.then_some(Actor::Developer)).find(|a| may(a))
+    }
+
+    /// The desk whose own `May` grants what `P` opened, else the developer.
+    fn acting_by(&self, field: impl Fn(&May) -> bool) -> Actor {
+        let desk = self.viewer.desks.iter().find(|d| field(&d.may)).map(|d| Actor::Charge(d.charge.id));
+        desk.unwrap_or(Actor::Developer)
+    }
+
+    /// The activities' history replayed, with its last event id.
+    async fn activities(&self) -> Result<(Activities, u32), ApiError> {
+        let events = self.app.store.activity_events().await?;
+        let activities = Activities::replay(&events)
+            .map_err(|e| sqlx::Error::Decode(format!("the stored activities do not replay: {e}").into()))?;
+        Ok((activities, events.len() as u32))
+    }
 }
 
 /// A group of routes, named for the `May` field that opens it.
@@ -121,8 +155,10 @@ pub enum ReadSetup {}
 pub enum RecordVotes {}
 /// `GET /api/meetings`, `GET /api/meetings/{id}`.
 pub enum ReadBoard {}
-/// Every `/api/meetings` route that changes something.
+/// Every `/api/meetings` route that changes something, but the acta.
 pub enum RunBoard {}
+/// Recording and correcting actas, and the paper book's last number.
+pub enum RecordActas {}
 
 impl Permission for ReadSetup {
     const NEEDS: &'static str = "seeing the church's setup needs a charge that serves today";
@@ -152,18 +188,25 @@ impl Permission for RunBoard {
     }
 }
 
+impl Permission for RecordActas {
+    const NEEDS: &'static str = "recording actas needs the clerk or the first elder";
+    fn granted(may: &May) -> bool {
+        may.record_actas
+    }
+}
+
 impl<P: Permission> FromRequestParts<AppState> for Can<P> {
     type Rejection = ApiError;
 
     /// 401 without a live session, 503 before the church has a setup, and
     /// 403 when no charge that serves today grants `P`.
     async fn from_request_parts(parts: &mut Parts, app: &AppState) -> Result<Self, ApiError> {
-        let Signed { viewer, setup } = signed(parts, app).await?;
+        let Signed { viewer, setup, developer, today } = signed(parts, app).await?;
         let setup = setup.ok_or(ApiError::Setup(SetupError::NoSetup))?;
         if !P::granted(&viewer.may) {
             return Err(ApiError::Forbidden(P::NEEDS));
         }
-        Ok(Self { app: Arc::clone(app), setup, _may: PhantomData })
+        Ok(Self { app: Arc::clone(app), setup, viewer, developer, today, _may: PhantomData })
     }
 }
 
@@ -172,6 +215,8 @@ impl<P: Permission> FromRequestParts<AppState> for Can<P> {
 struct Signed {
     viewer: Viewer,
     setup: Option<Setup>,
+    developer: bool,
+    today: Date,
 }
 
 /// Read once per request: the session cookie, the live session it names,
@@ -181,11 +226,12 @@ async fn signed(parts: &Parts, app: &App) -> Result<Signed, ApiError> {
     let token = sign_in::session_token(&parts.headers).ok_or(ApiError::SignedOut)?;
     let person = app.store.signed_in(token, now.unix).await?.ok_or(ApiError::SignedOut)?;
     let setup = app.store.setup().await?;
+    let developer = is_developer(&person.email, app.developer.as_deref());
     let viewer = match &setup {
         Some(setup) => Viewer::new(setup, person, now.today, app.developer.as_deref()),
         None => Viewer::before_setup(person, app.developer.as_deref()),
     };
-    Ok(Signed { viewer, setup })
+    Ok(Signed { viewer, setup, developer, today: now.today })
 }
 
 /// Where the time comes from: the system clock in production, and a fixed
@@ -224,9 +270,14 @@ pub enum ApiError {
     NotFound,
     /// Another request changed the meeting first.
     Conflict,
+    /// Another request wrote an acta version or an activity event first.
+    Stale,
     Agenda(AgendaError),
-    /// Names something the server does not store yet. Says what.
-    NotStoredYet(&'static str),
+    Acta(ActaError),
+    Activity(ActivityError),
+    Scan(ScanError),
+    /// A body that is not what the route reads. Says why.
+    BadBody(String),
     Setup(SetupError),
     NoEmail(ChargeId),
     Workos(WorkosError),
@@ -242,6 +293,18 @@ impl From<sqlx::Error> for ApiError {
 impl From<AgendaError> for ApiError {
     fn from(e: AgendaError) -> Self {
         Self::Agenda(e)
+    }
+}
+
+impl From<ActaError> for ApiError {
+    fn from(e: ActaError) -> Self {
+        Self::Acta(e)
+    }
+}
+
+impl From<ActivityError> for ApiError {
+    fn from(e: ActivityError) -> Self {
+        Self::Activity(e)
     }
 }
 
@@ -327,6 +390,13 @@ mod tests {
             (Method::GET, "/api/meetings/1", None, [S, F, A, A, F, A, F, A]),
             (Method::POST, "/api/meetings", new_meeting, [S, F, F, F, F, A, F, A]),
             (Method::POST, "/api/meetings/1/items", new_item, [S, F, F, F, F, A, F, A]),
+            (Method::GET, "/api/meetings/1/next-number", None, [S, F, F, F, F, A, F, A]),
+            (Method::PUT, "/api/meetings/1/details", Some(json!({ "time": null, "place": null })), [S, F, F, F, F, A, F, A]),
+            (Method::GET, "/api/meetings/1/acta", None, [S, F, A, A, F, A, F, A]),
+            (Method::PUT, "/api/actas/paper/board/2026", Some(json!({ "last": 3 })), [S, F, A, F, F, A, F, A]),
+            (Method::GET, "/api/activities", None, [S, F, A, A, A, A, F, A]),
+            (Method::GET, "/api/desks/3/outcomes", None, [S, F, F, A, F, F, F, A]),
+            (Method::GET, "/api/scans/1", None, [S, F, A, A, A, A, F, A]),
             (Method::DELETE, "/api/meetings/1/items/1", None, [S, F, F, F, F, A, F, A]),
             (Method::POST, "/api/meetings/1/advance", None, [S, F, F, F, F, A, F, A]),
         ];

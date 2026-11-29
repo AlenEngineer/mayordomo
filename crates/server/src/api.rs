@@ -2,21 +2,27 @@ use std::sync::Arc;
 
 use axum::{
     Json, Router,
-    extract::Path,
-    http::StatusCode,
+    body::Bytes,
+    extract::{DefaultBodyLimit, Path},
+    http::{StatusCode, header},
     response::{IntoResponse, Response},
-    routing::{any, delete, get, post},
+    routing::{any, delete, get, post, put},
 };
 use domain::{
-    ChargeId,
+    ChargeId, ScanId,
     access::{Invitation, Viewer},
-    agenda::{AgendaError, ItemId, Meeting, MeetingId, NewItem, NewMeeting},
+    acta::{ActaNumber, ActaRecord, DeskOutcome, NewActa, RecordedActa},
+    activity::{ActivitiesView, NewActivityEvent},
+    agenda::{AgendaError, ItemId, Meeting, MeetingDetails, MeetingId, NewMeeting, NewPoint},
     catalog::Catalog,
-    setup::{Change, Entry, NewEntry, SetupError},
+    setup::{Change, Entry, NewEntry, SetupError, VotingBody},
 };
+use serde::Deserialize;
 use serde_json::json;
 
-use crate::access::{self, ApiError, App, Can, FirstSetup, Me, ReadBoard, ReadSetup, RecordVotes, RunBoard, WorkosError};
+use crate::access::{
+    self, ApiError, App, Can, FirstSetup, MAX_UPLOAD, Me, ReadBoard, ReadSetup, RecordActas, RecordVotes, RunBoard, ScanError, WorkosError,
+};
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
@@ -25,9 +31,17 @@ impl IntoResponse for ApiError {
             Self::Forbidden(needs) => (StatusCode::FORBIDDEN, needs.to_owned()),
             Self::NotFound => (StatusCode::NOT_FOUND, "not found".to_owned()),
             Self::Conflict => (StatusCode::CONFLICT, "the meeting changed; reload and try again".to_owned()),
-            Self::Agenda(e @ (AgendaError::AgendaClosed | AgendaError::AlreadyHeld)) => (StatusCode::CONFLICT, e.to_string()),
+            Self::Stale => (StatusCode::CONFLICT, "someone else recorded something first; reload and try again".to_owned()),
+            Self::Agenda(e @ (AgendaError::AgendaClosed | AgendaError::AlreadyHeld | AgendaError::NotCalled)) => {
+                (StatusCode::CONFLICT, e.to_string())
+            }
             Self::Agenda(e) => (StatusCode::UNPROCESSABLE_ENTITY, e.to_string()),
-            Self::NotStoredYet(what) => (StatusCode::UNPROCESSABLE_ENTITY, what.to_owned()),
+            Self::Acta(e) => (StatusCode::UNPROCESSABLE_ENTITY, e.to_string()),
+            Self::Activity(e) => (StatusCode::UNPROCESSABLE_ENTITY, e.to_string()),
+            Self::Scan(e @ (ScanError::Heic | ScanError::Unsupported)) => (StatusCode::UNSUPPORTED_MEDIA_TYPE, e.to_string()),
+            Self::Scan(e @ ScanError::PdfTooLarge) => (StatusCode::PAYLOAD_TOO_LARGE, e.to_string()),
+            Self::Scan(e @ ScanError::Unreadable(_)) => (StatusCode::UNPROCESSABLE_ENTITY, e.to_string()),
+            Self::BadBody(why) => (StatusCode::UNPROCESSABLE_ENTITY, why),
             Self::Setup(e @ SetupError::NoSetup) => (StatusCode::SERVICE_UNAVAILABLE, e.to_string()),
             Self::Setup(e @ SetupError::Stale) => (StatusCode::CONFLICT, e.to_string()),
             Self::Setup(e) => (StatusCode::UNPROCESSABLE_ENTITY, e.to_string()),
@@ -63,8 +77,18 @@ pub fn router(app: App) -> Router {
         .route("/api/meetings", get(meetings).post(create_meeting))
         .route("/api/meetings/{id}", get(meeting))
         .route("/api/meetings/{id}/advance", post(advance))
+        .route("/api/meetings/{id}/next-number", get(offered_number))
+        .route("/api/meetings/{id}/number", put(renumber))
+        .route("/api/meetings/{id}/details", put(set_details))
         .route("/api/meetings/{id}/items", post(add_item))
         .route("/api/meetings/{id}/items/{item}", delete(remove_item))
+        .route("/api/meetings/{id}/acta", get(acta).post(record_acta))
+        .route("/api/actas/paper/{body}/{year}", put(set_last_on_paper))
+        .route("/api/desks/{charge}/outcomes", get(desk_outcomes))
+        .route("/api/activities", get(activities))
+        .route("/api/activities/events", post(record_activity))
+        .route("/api/scans", post(upload_scan).layer(DefaultBodyLimit::max(MAX_UPLOAD)))
+        .route("/api/scans/{id}", get(scan))
         // Otherwise main's page fallback would answer a mistyped API path with the page.
         .route("/api/{*rest}", any(|| async { ApiError::NotFound }))
         .with_state(Arc::new(app))
@@ -110,16 +134,89 @@ async fn create_meeting(can: Can<RunBoard>, Json(new): Json<NewMeeting>) -> Resu
     Ok((StatusCode::CREATED, Json(can.create_meeting(&new).await?)))
 }
 
-async fn advance(can: Can<RunBoard>, Path(id): Path<i64>) -> ApiResult<Meeting> {
-    Ok(Json(can.advance(MeetingId(id)).await?))
+/// Whoever calls a meeting may write another acta number than the one offered.
+#[derive(Deserialize)]
+struct Called {
+    number: Option<u32>,
 }
 
-async fn add_item(can: Can<RunBoard>, Path(id): Path<i64>, Json(item): Json<NewItem>) -> Result<(StatusCode, Json<Meeting>), ApiError> {
-    Ok((StatusCode::CREATED, Json(can.add_item(MeetingId(id), &item).await?)))
+/// The body is optional: none, or `{"number": n}` when calling a draft.
+async fn advance(can: Can<RunBoard>, Path(id): Path<i64>, body: Bytes) -> ApiResult<Meeting> {
+    let number = if body.is_empty() {
+        None
+    } else {
+        serde_json::from_slice::<Called>(&body).map_err(|e| ApiError::BadBody(e.to_string()))?.number
+    };
+    Ok(Json(can.advance(MeetingId(id), number).await?))
+}
+
+async fn offered_number(can: Can<RunBoard>, Path(id): Path<i64>) -> ApiResult<ActaNumber> {
+    Ok(Json(can.offered_number(MeetingId(id)).await?))
+}
+
+#[derive(Deserialize)]
+struct Number {
+    n: u32,
+}
+
+async fn renumber(can: Can<RunBoard>, Path(id): Path<i64>, Json(Number { n }): Json<Number>) -> ApiResult<Meeting> {
+    Ok(Json(can.renumber(MeetingId(id), n).await?))
+}
+
+async fn set_details(can: Can<RunBoard>, Path(id): Path<i64>, Json(details): Json<MeetingDetails>) -> ApiResult<Meeting> {
+    Ok(Json(can.set_details(MeetingId(id), &details).await?))
+}
+
+async fn add_item(can: Can<RunBoard>, Path(id): Path<i64>, Json(point): Json<NewPoint>) -> Result<(StatusCode, Json<Meeting>), ApiError> {
+    Ok((StatusCode::CREATED, Json(can.add_item(MeetingId(id), &point).await?)))
 }
 
 async fn remove_item(can: Can<RunBoard>, Path((id, item)): Path<(i64, i64)>) -> ApiResult<Meeting> {
     Ok(Json(can.remove_item(MeetingId(id), ItemId(item)).await?))
+}
+
+async fn acta(can: Can<ReadBoard>, Path(id): Path<i64>) -> ApiResult<ActaRecord> {
+    Ok(Json(can.acta(MeetingId(id)).await?))
+}
+
+async fn record_acta(can: Can<RecordActas>, Path(id): Path<i64>, Json(new): Json<NewActa>) -> Result<(StatusCode, Json<RecordedActa>), ApiError> {
+    Ok((StatusCode::CREATED, Json(can.record_acta(MeetingId(id), new).await?)))
+}
+
+#[derive(Deserialize)]
+struct LastOnPaper {
+    last: u32,
+}
+
+async fn set_last_on_paper(
+    can: Can<RecordActas>,
+    Path((body, year)): Path<(VotingBody, u16)>,
+    Json(LastOnPaper { last }): Json<LastOnPaper>,
+) -> Result<StatusCode, ApiError> {
+    can.set_last_on_paper(body, year, last).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn desk_outcomes(can: Can<ReadSetup>, Path(charge): Path<u32>) -> ApiResult<Vec<DeskOutcome>> {
+    Ok(Json(can.desk_outcomes(ChargeId(charge)).await?))
+}
+
+async fn activities(can: Can<ReadSetup>) -> ApiResult<ActivitiesView> {
+    Ok(Json(can.activities_view().await?))
+}
+
+async fn record_activity(can: Can<ReadSetup>, Json(new): Json<NewActivityEvent>) -> Result<(StatusCode, Json<ActivitiesView>), ApiError> {
+    Ok((StatusCode::CREATED, Json(can.record_activity(new).await?)))
+}
+
+async fn upload_scan(can: Can<ReadSetup>, body: Bytes) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+    let id = can.upload_scan(body.to_vec()).await?;
+    Ok((StatusCode::CREATED, Json(json!({ "id": id }))))
+}
+
+async fn scan(can: Can<ReadSetup>, Path(id): Path<u32>) -> Result<Response, ApiError> {
+    let scan = can.scan(ScanId(id)).await?;
+    Ok(([(header::CONTENT_TYPE, scan.media_type), (header::CACHE_CONTROL, "private, max-age=86400".to_owned())], scan.bytes).into_response())
 }
 
 #[cfg(test)]
@@ -129,7 +226,7 @@ mod tests {
 
     use super::*;
     use crate::store::{Store, tests::TempDatabase};
-    use crate::testing::{DEVELOPER, TestApp, vote};
+    use crate::testing::{DEVELOPER, TestApp, photo, vote};
 
     fn item(section: &str, title: &str) -> Option<Value> {
         Some(json!({ "section": section, "office": "tesorero", "title": title, "presenter": null, "request": "accept_report",
@@ -166,6 +263,149 @@ mod tests {
         assert_eq!(status, StatusCode::CONFLICT);
     }
 
+    /// A youth camp on the back of a slip, inviting the church.
+    fn camp() -> Value {
+        json!({ "office": "tesorero", "name": "Campamento", "dates": { "day": "2027-04-14" }, "time": null, "place": null,
+                "purpose": null, "audience": null, "responsible": null, "people_needed": null, "other_office": null,
+                "budget": "480", "income": null, "invites_church": true, "from_calendar": null })
+    }
+
+    /// The clerk's acta for meeting `meeting`, giving each `(item, outcome)`.
+    fn acta(after: u32, meeting: i64, outcomes: &[(i64, &str)]) -> Option<Value> {
+        let outcomes: Vec<Value> =
+            outcomes.iter().map(|(item, outcome)| json!({ "item": item, "outcome": outcome, "votes": null, "note": null })).collect();
+        Some(json!({ "after": after, "acta": {
+            "meeting": meeting, "number": { "body": "board", "year": 1999, "n": 99 }, "presided": "pastor",
+            "started_at": "19:00", "ended_at": null, "devotional_by": null, "closing_prayer_by": null, "previous": "not_read",
+            "attendance": [{ "who": { "charge": 3 }, "presence": "video" }], "outcomes": outcomes, "free": [],
+            "source": { "paper": { "typist": "developer", "scans": [] } } } }))
+    }
+
+    #[tokio::test]
+    async fn a_slip_typed_from_paper_keeps_its_pages_its_typist_and_its_activity() {
+        let app = TestApp::seeded().await;
+        let [_, _, ana, luis, marta, pedro, _, dev] = app.with_officers().await;
+        let (status, page) = app.upload(&pedro, photo(3000, 2000, image::ImageFormat::Png)).await;
+        assert_eq!(status, StatusCode::CREATED, "{page}");
+        let mut slip = item("planes-de-departamentos", "Campamento").unwrap();
+        slip["request"] = json!("other_decision");
+        slip["new_activity"] = camp();
+        slip["paper"] = json!([page["id"]]);
+        let (status, meeting) = app.call(&pedro, Method::POST, "/api/meetings/1/items", Some(slip.clone())).await;
+        assert_eq!(status, StatusCode::CREATED, "{meeting}");
+        let point = &meeting["items"][1];
+        assert_eq!(point["source"], json!({ "paper": { "typist": { "charge": 5 }, "scans": [page["id"]] } }), "Pedro typed it");
+        assert_eq!(point["activity"], 1);
+        assert_eq!(meeting["items"][0]["source"], json!({ "in_app": { "by": "developer" } }));
+
+        let (_, seen) = app.call(&luis, Method::GET, "/api/activities", None).await;
+        assert_eq!((&seen["latest"], &seen["activities"][0]["office"], &seen["activities"][0]["approval"]), (&json!(1), &json!("tesorero"), &Value::Null));
+        let (_, unseen) = app.call(&marta, Method::GET, "/api/activities", None).await;
+        assert_eq!(unseen["activities"], json!([]), "multimedia neither holds the office nor sits on the board");
+
+        slip["activity"] = json!(1);
+        let (status, body) = app.call(&pedro, Method::POST, "/api/meetings/1/items", Some(slip)).await;
+        assert_eq!((status, body["error"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("a point names one activity: an existing one or a new one, not both")));
+
+        let edit = json!({ "after": 1, "event": { "kind": "edit_activity", "activity": 1, "value": camp() } });
+        assert_eq!(app.call(&pedro, Method::POST, "/api/activities/events", Some(edit.clone())).await.0, StatusCode::FORBIDDEN, "later edits are the office's");
+        assert_eq!(app.call(&ana, Method::POST, "/api/activities/events", Some(edit.clone())).await.0, StatusCode::FORBIDDEN);
+        let (status, edited) = app.call(&luis, Method::POST, "/api/activities/events", Some(edit.clone())).await;
+        assert_eq!((status, &edited["latest"]), (StatusCode::CREATED, &json!(2)));
+        assert_eq!(app.call(&dev, Method::POST, "/api/activities/events", Some(edit)).await.0, StatusCode::CONFLICT, "event 1 is no longer the last");
+    }
+
+    #[tokio::test]
+    async fn calling_a_meeting_numbers_it_after_the_paper_book_and_a_written_number_is_kept_and_recorded() {
+        let app = TestApp::seeded().await;
+        let [_, _, ana, _, _, pedro, _, _] = app.with_officers().await;
+        let paper = Some(json!({ "last": 21 }));
+        assert_eq!(app.call(&ana, Method::PUT, "/api/actas/paper/board/2026", paper).await.0, StatusCode::NO_CONTENT);
+        let (_, offered) = app.call(&pedro, Method::GET, "/api/meetings/1/next-number", None).await;
+        assert_eq!(offered, json!({ "body": "board", "year": 2026, "n": 22 }));
+        let (_, first) = app.call(&pedro, Method::POST, "/api/meetings/1/advance", None).await;
+        assert_eq!((&first["state"], &first["number"]["n"], &first["number_changes"]), (&json!("called"), &json!(22), &json!([])));
+
+        app.call(&pedro, Method::POST, "/api/meetings", Some(json!({ "date": "2026-12-20", "kind": "regular" }))).await;
+        let (_, second) = app.call(&pedro, Method::POST, "/api/meetings/2/advance", Some(json!({ "number": 22 }))).await;
+        assert_eq!((&second["number"]["n"], &second["duplicate_number"]), (&json!(22), &json!(true)), "a repeated number is flagged, not refused");
+        let change = &second["number_changes"][0];
+        assert_eq!((&change["previous"]["n"], &change["now"]["n"], &change["by"]), (&json!(23), &json!(22), &json!({ "charge": 5 })));
+        assert_eq!(app.call(&pedro, Method::GET, "/api/meetings/1", None).await.1["duplicate_number"], true);
+
+        let (_, renumbered) = app.call(&pedro, Method::PUT, "/api/meetings/2/number", Some(json!({ "n": 23 }))).await;
+        assert_eq!((&renumbered["duplicate_number"], renumbered["number_changes"].as_array().map(Vec::len)), (&json!(false), Some(2)));
+        app.call(&pedro, Method::POST, "/api/meetings", Some(json!({ "date": "2027-01-10", "kind": "regular" }))).await;
+        assert_eq!(app.call(&pedro, Method::PUT, "/api/meetings/3/number", Some(json!({ "n": 4 }))).await.0, StatusCode::CONFLICT);
+        assert_eq!(app.call(&pedro, Method::GET, "/api/meetings/3/next-number", None).await.1["n"], 1, "a new year starts again");
+        assert_eq!(app.call(&pedro, Method::POST, "/api/meetings/3/advance", Some(json!({ "number": 0 }))).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+
+        let details = json!({ "time": "19:30", "place": { "church": "templo" } });
+        assert_eq!(app.call(&pedro, Method::PUT, "/api/meetings/1/details", Some(details)).await.0, StatusCode::UNPROCESSABLE_ENTITY, "the example church has no places");
+        let details = json!({ "time": "19:30", "place": { "other": "Salón comunal" } });
+        let (_, meeting) = app.call(&pedro, Method::PUT, "/api/meetings/1/details", Some(details)).await;
+        assert_eq!((&meeting["time"], &meeting["place"]), (&json!("19:30"), &json!({ "other": "Salón comunal" })));
+    }
+
+    #[tokio::test]
+    async fn the_clerks_acta_approves_a_slips_activity_and_a_correction_withdraws_it() {
+        let app = TestApp::seeded().await;
+        let [_, _, ana, luis, marta, pedro, _, _] = app.with_officers().await;
+        let mut slip = item("planes-de-departamentos", "Campamento").unwrap();
+        slip["request"] = json!("other_decision");
+        slip["new_activity"] = camp();
+        app.call(&pedro, Method::POST, "/api/meetings/1/items", Some(slip)).await;
+        app.call(&pedro, Method::POST, "/api/meetings/1/advance", None).await;
+
+        let (status, recorded) = app.call(&ana, Method::POST, "/api/meetings/1/acta", acta(0, 1, &[(1, "accepted"), (2, "approved")])).await;
+        assert_eq!(status, StatusCode::CREATED, "{recorded}");
+        assert_eq!((&recorded["version"], &recorded["by"]), (&json!(1), &json!({ "charge": 2 })));
+        assert_eq!(recorded["acta"]["number"], json!({ "body": "board", "year": 2026, "n": 1 }), "the meeting's number, not the one sent");
+        assert_eq!(recorded["acta"]["source"], json!({ "paper": { "typist": { "charge": 2 }, "scans": [] } }));
+        assert_eq!(app.call(&pedro, Method::GET, "/api/meetings/1", None).await.1["state"], "held", "recording the acta marks it held");
+        let (_, activities) = app.call(&luis, Method::GET, "/api/activities", None).await;
+        assert_eq!(activities["activities"][0]["approval"]["acta"]["n"], 1);
+
+        let stale = app.call(&ana, Method::POST, "/api/meetings/1/acta", acta(0, 1, &[(2, "postponed")])).await;
+        assert_eq!(stale.0, StatusCode::CONFLICT);
+        let (status, _) = app.call(&ana, Method::POST, "/api/meetings/1/acta", acta(1, 1, &[(1, "accepted"), (2, "postponed")])).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let (_, activities) = app.call(&luis, Method::GET, "/api/activities", None).await;
+        assert_eq!(activities["activities"][0]["approval"], Value::Null, "the correction withdrew the approval");
+
+        let (_, record) = app.call(&luis, Method::GET, "/api/meetings/1/acta", None).await;
+        assert_eq!(record["versions"].as_array().map(Vec::len), Some(2));
+        assert_eq!(record["flags"], json!([{ "no_reason": { "item": 2 } }]));
+        assert_eq!(app.call(&marta, Method::GET, "/api/meetings/1/acta", None).await.0, StatusCode::FORBIDDEN);
+
+        let (_, outcomes) = app.call(&luis, Method::GET, "/api/desks/3/outcomes", None).await;
+        let found: Vec<(&Value, &Value)> = outcomes.as_array().unwrap().iter().map(|o| (&o["item"], &o["outcome"]["outcome"])).collect();
+        assert_eq!(found, [(&json!(1), &json!("accepted")), (&json!(2), &json!("postponed"))]);
+        assert_eq!(app.call(&ana, Method::GET, "/api/desks/3/outcomes", None).await.0, StatusCode::FORBIDDEN, "another desk's outcomes");
+        assert_eq!(app.call(&luis, Method::POST, "/api/meetings/1/acta", acta(2, 1, &[])).await.0, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn a_page_is_kept_once_for_the_board_and_whoever_uploaded_it() {
+        let app = TestApp::seeded().await;
+        let [nobody, _, ana, _, marta, pedro, olga, _] = app.with_officers().await;
+        let page = photo(640, 480, image::ImageFormat::Jpeg);
+        let (status, first) = app.upload(&marta, page.clone()).await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(app.upload(&pedro, page.clone()).await.1, first, "the same page twice is kept once");
+        let uri = format!("/api/scans/{}", first["id"]);
+        assert_eq!(app.fetch(&marta, &uri).await, (StatusCode::OK, "image/jpeg".to_owned(), page.clone()));
+        assert_eq!(app.fetch(&ana, &uri).await.0, StatusCode::OK);
+        assert_eq!(app.fetch(&olga, &uri).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(app.fetch(&nobody, &uri).await.0, StatusCode::UNAUTHORIZED);
+        let (status, _) = app.upload(&pedro, photo(640, 480, image::ImageFormat::Png)).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let (_, pedros) = app.upload(&pedro, photo(641, 480, image::ImageFormat::Png)).await;
+        assert_eq!(app.fetch(&marta, &format!("/api/scans/{}", pedros["id"])).await.0, StatusCode::FORBIDDEN, "another's page, off the board");
+        let (status, body) = app.upload(&marta, b"not a photo".to_vec()).await;
+        assert_eq!((status, body["error"].as_str()), (StatusCode::UNSUPPORTED_MEDIA_TYPE, Some("a scan is a JPEG, PNG or WebP photo, or a PDF")));
+    }
+
     #[tokio::test]
     async fn bad_input_is_rejected_with_a_reason() {
         let app = TestApp::seeded().await;
@@ -185,7 +425,7 @@ mod tests {
         with_an_activity["activity"] = json!(1);
         let (status, body) = app.call(&dev, Method::POST, "/api/meetings/1/items", Some(with_an_activity)).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-        assert!(body["error"].as_str().unwrap().contains("not stored yet"), "{body}");
+        assert!(body["error"].as_str().unwrap().contains("activity 1"), "an activity that does not exist: {body}");
         let (status, _) = app.call(&dev, Method::POST, "/api/meetings/9/items", item("finanzas", "X")).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
         let (status, _) = app.call(&dev, Method::DELETE, "/api/meetings/1/items/9", None).await;

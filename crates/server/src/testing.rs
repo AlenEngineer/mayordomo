@@ -132,6 +132,30 @@ impl TestApp {
         (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
     }
 
+    /// Uploads `bytes` to `POST /api/scans` as `who`.
+    pub async fn upload(&self, who: &Cookie, bytes: Vec<u8>) -> (StatusCode, Value) {
+        let mut request = Request::post("/api/scans").header(header::CONTENT_TYPE, "application/octet-stream");
+        if let Some(pair) = &who.0 {
+            request = request.header(header::COOKIE, pair);
+        }
+        let response = self.send_body(request, Body::from(bytes)).await;
+        let status = response.status();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+    }
+
+    /// `GET uri` as `who`: the status, the Content-Type and the raw body.
+    pub async fn fetch(&self, who: &Cookie, uri: &str) -> (StatusCode, String, Vec<u8>) {
+        let mut request = Request::get(uri);
+        if let Some(pair) = &who.0 {
+            request = request.header(header::COOKIE, pair);
+        }
+        let response = self.send(request).await;
+        let status = response.status();
+        let media_type = response.headers().get(header::CONTENT_TYPE).map_or(String::new(), |v| v.to_str().unwrap().to_owned());
+        (status, media_type, response.into_body().collect().await.unwrap().to_bytes().to_vec())
+    }
+
     /// A request with no body, from a browser on localhost:3000 unless it names another host.
     pub async fn send(&self, request: request::Builder) -> Response<Body> {
         self.send_body(request, Body::empty()).await
@@ -324,6 +348,13 @@ pub fn example_church() -> Change {
         "elect": [{ "office": "primer-anciano", "holder": { "name": "Hermano de ejemplo" }, "term": { "start_year": 2026 } }],
     }))
     .unwrap()
+}
+
+/// A plain photo of `width` by `height` in `format`.
+pub fn photo(width: u32, height: u32, format: image::ImageFormat) -> Vec<u8> {
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    image::RgbImage::from_pixel(width, height, image::Rgb([200, 210, 190])).write_to(&mut bytes, format).unwrap();
+    bytes.into_inner()
 }
 
 pub fn examples() -> PathBuf {

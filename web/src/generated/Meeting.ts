@@ -6,6 +6,7 @@ import type { CalendarDate } from "./CalendarDate";
 import type { MeetingId } from "./MeetingId";
 import type { MeetingKind } from "./MeetingKind";
 import type { MeetingState } from "./MeetingState";
+import type { NumberChange } from "./NumberChange";
 import type { PlaceRef } from "./PlaceRef";
 import type { ServiceTime } from "./ServiceTime";
 
@@ -14,9 +15,18 @@ import type { ServiceTime } from "./ServiceTime";
  */
 export type Meeting = { id: MeetingId, date: CalendarDate, kind: MeetingKind, state: MeetingState, time: ServiceTime | null, place: PlaceRef | null, 
 /**
- * Given when the meeting is called, from `ActaNumber::next`.
+ * Given when the meeting is called: `ActaNumber::next`, or the number
+ * whoever called it wrote instead.
  */
 number: ActaNumber | null, 
+/**
+ * Every time the number was written over, oldest first.
+ */
+number_changes: Array<NumberChange>, 
+/**
+ * Another meeting has the same number. Flagged, never refused.
+ */
+duplicate_number: boolean, 
 /**
  * Copied from the catalog's board agenda when the meeting is created,
  * so later catalog changes do not rewrite past agendas.

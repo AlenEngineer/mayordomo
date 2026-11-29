@@ -78,8 +78,9 @@ impl Viewer {
     }
 }
 
-fn is_developer(email: &str, developer: Option<&str>) -> bool {
-    developer.map(normalize_email).is_some_and(|d| !d.is_empty() && d == email)
+/// Whether `email` is the deploy's developer email, compared as holders' emails are kept.
+pub fn is_developer(email: &str, developer: Option<&str>) -> bool {
+    developer.map(normalize_email).is_some_and(|d| !d.is_empty() && d == normalize_email(email))
 }
 
 /// What a viewer may do. Each field unlocks one group of routes and is

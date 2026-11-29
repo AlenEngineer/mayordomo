@@ -13,7 +13,7 @@ use crate::agenda::{AgendaItem, ItemId, Meeting, MeetingId, Request};
 use crate::catalog::OfficeId;
 use crate::schedule::ServiceTime;
 use crate::setup::{Setup, VotingBody};
-use crate::{Balboas, ChargeId, Source};
+use crate::{Actor, Balboas, ChargeId, Date, Source};
 
 /// "22/2026": one sequence per calendar year for each voting body, so
 /// numbering the board's and the church's actas together later is a data choice.
@@ -26,11 +26,73 @@ pub struct ActaNumber {
 }
 
 impl ActaNumber {
-    /// The number after the highest `existing` one of `body` in `year`.
-    pub fn next<'a>(body: VotingBody, year: u16, existing: impl IntoIterator<Item = &'a ActaNumber>) -> Self {
+    /// The number after the highest `existing` one of `body` in `year`, or
+    /// after `last_on_paper`, the last acta the paper book reached that
+    /// year, when that is higher. Only a proposal: whoever calls the
+    /// meeting may write another, and a repeated number is flagged, never refused.
+    pub fn next<'a>(body: VotingBody, year: u16, existing: impl IntoIterator<Item = &'a ActaNumber>, last_on_paper: u32) -> Self {
         let last = existing.into_iter().filter(|a| a.body == body && a.year == year).map(|a| a.n).max().unwrap_or(0);
-        Self { body, year, n: last + 1 }
+        Self { body, year, n: last.max(last_on_paper) + 1 }
     }
+}
+
+/// A meeting's acta number written over the one it had or was offered,
+/// with who wrote it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct NumberChange {
+    /// The number the meeting had, or the one Convocar offered.
+    pub previous: ActaNumber,
+    pub now: ActaNumber,
+    pub by: Actor,
+    /// UTC, `YYYY-MM-DDTHH:MM:SSZ`, set by the database.
+    pub at: String,
+}
+
+/// One version of a meeting's acta as stored: who recorded it and when.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[ts(export)]
+pub struct RecordedActa {
+    /// 1 for the acta as first recorded, then one more per correction.
+    pub version: u32,
+    pub by: Actor,
+    /// UTC, `YYYY-MM-DDTHH:MM:SSZ`, set by the database.
+    pub at: String,
+    pub acta: Acta,
+}
+
+/// An acta to record, or a correction of version `after`. The server sets
+/// its meeting and number from the meeting, and its source's actor from
+/// whoever records it.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, TS)]
+#[ts(export)]
+pub struct NewActa {
+    /// 0 for a meeting's first acta.
+    pub after: u32,
+    pub acta: Acta,
+}
+
+/// A meeting's acta for the board: every version, oldest first, and the
+/// current version's flags. No versions until the clerk records it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[ts(export)]
+pub struct ActaRecord {
+    pub versions: Vec<RecordedActa>,
+    pub flags: Vec<Flag>,
+}
+
+/// What the board decided about one of a desk's points, as its current
+/// acta says. A desk sees only these, never the rest of the acta.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[ts(export)]
+pub struct DeskOutcome {
+    pub meeting: MeetingId,
+    pub date: Date,
+    pub acta: ActaNumber,
+    pub item: ItemId,
+    pub title: String,
+    pub request: Request,
+    pub outcome: ItemOutcome,
 }
 
 impl fmt::Display for ActaNumber {
@@ -332,20 +394,30 @@ impl ActaHistory {
     }
 }
 
-/// The current outcome of every point that goes back to `office`, with
-/// the acta that records it.
-pub fn outcomes_for_office<'a>(
-    office: &'a OfficeId,
-    actas: &'a [ActaHistory],
-    meetings: &'a [Meeting],
-) -> impl Iterator<Item = (&'a Acta, &'a AgendaItem, &'a ItemOutcome)> {
-    actas.iter().map(ActaHistory::current).flat_map(move |acta| {
-        let items = meetings.iter().find(|m| m.id == acta.meeting).map_or(&[][..], |m| &m.items[..]);
-        acta.outcomes.iter().filter_map(move |o| {
-            let item = items.iter().find(|i| i.id == o.item && i.office.as_ref() == Some(office))?;
-            Some((acta, item, o))
+/// The current outcome of every point that goes back to `office`, oldest
+/// meeting first.
+pub fn outcomes_for_office(office: &OfficeId, actas: &[ActaHistory], meetings: &[Meeting]) -> Vec<DeskOutcome> {
+    let mut found: Vec<DeskOutcome> = actas
+        .iter()
+        .map(ActaHistory::current)
+        .filter_map(|acta| Some((acta, meetings.iter().find(|m| m.id == acta.meeting)?)))
+        .flat_map(|(acta, meeting)| {
+            acta.outcomes.iter().filter_map(move |o| {
+                let item = meeting.items.iter().find(|i| i.id == o.item && i.office.as_ref() == Some(office))?;
+                Some(DeskOutcome {
+                    meeting: meeting.id,
+                    date: meeting.date,
+                    acta: acta.number,
+                    item: item.id,
+                    title: item.title.clone(),
+                    request: item.request,
+                    outcome: o.clone(),
+                })
+            })
         })
-    })
+        .collect();
+    found.sort_by_key(|o| (o.date, o.meeting.0, o.item.0));
+    found
 }
 
 #[cfg(test)]
@@ -387,6 +459,8 @@ mod tests {
             time: None,
             place: None,
             number: Some(number(22)),
+            number_changes: vec![],
+            duplicate_number: false,
             sections: vec![],
             items,
         }
@@ -421,10 +495,16 @@ mod tests {
     fn acta_numbers_count_per_body_per_year_and_restart_in_january() {
         let church = ActaNumber { body: VotingBody::Church, year: 2026, n: 40 };
         let existing = [number(20), number(21), church, ActaNumber { body: BOARD, year: 2025, n: 30 }];
-        assert_eq!(ActaNumber::next(BOARD, 2026, &existing), number(22));
-        assert_eq!(ActaNumber::next(VotingBody::Church, 2026, &existing).n, 41);
-        assert_eq!(ActaNumber::next(BOARD, 2027, &existing), ActaNumber { body: BOARD, year: 2027, n: 1 });
+        assert_eq!(ActaNumber::next(BOARD, 2026, &existing, 0), number(22));
+        assert_eq!(ActaNumber::next(VotingBody::Church, 2026, &existing, 0).n, 41);
+        assert_eq!(ActaNumber::next(BOARD, 2027, &existing, 0), ActaNumber { body: BOARD, year: 2027, n: 1 });
         assert_eq!(number(22).to_string(), "22/2026");
+    }
+
+    #[test]
+    fn the_first_acta_in_the_app_follows_the_paper_book() {
+        assert_eq!(ActaNumber::next(BOARD, 2026, &[], 21), number(22));
+        assert_eq!(ActaNumber::next(BOARD, 2026, &[number(23)], 21), number(24), "the app's own numbers win once higher");
     }
 
     #[test]
@@ -500,7 +580,7 @@ mod tests {
             ActaHistory::new(acta(2, vec![outcome(3, Outcome::Returned, Some("Incompleto"))])),
         ];
         let treasurer = OfficeId::from("tesorero");
-        let found: Vec<(i64, Outcome)> = outcomes_for_office(&treasurer, &actas, &meetings).map(|(_, i, o)| (i.id.0, o.outcome)).collect();
+        let found: Vec<(i64, Outcome)> = outcomes_for_office(&treasurer, &actas, &meetings).iter().map(|o| (o.item.0, o.outcome.outcome)).collect();
         assert_eq!(found, [(1, Outcome::Accepted), (3, Outcome::Returned)]);
     }
 
