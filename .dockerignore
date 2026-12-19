@@ -4,3 +4,4 @@ web/dist
 web/.svelte-kit
 *.db*
 .git
+window

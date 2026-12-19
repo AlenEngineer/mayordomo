@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Starts everything for trying the app by hand: the API on 127.0.0.1:3000,
 # the web dev server on localhost:5173, which passes /api through to it, and
-# a window on the dev server (window/, #29). Closing the window, or Ctrl-C,
-# stops all three.
+# a window on the dev server (window/, #29). When any of them stops, or on
+# Ctrl-C or SIGTERM, all of them stop.
 #
 #   WORKOS_CLIENT_ID=client_… WORKOS_API_KEY=sk_test_… scripts/dev.sh
 #
@@ -48,9 +48,13 @@ wait_for 127.0.0.1 3000
 pids+=($!)
 wait_for localhost 5173
 
+# The window runs in the background like the servers: bash runs a trap only
+# between commands, so a window in the foreground would hold off SIGTERM
+# until it closed. Whichever of them stops first, the trap stops the rest.
 if ((window)); then
-    window/target/debug/mayordomo-window
+    window/target/debug/mayordomo-window &
+    pids+=($!)
 else
     echo "Open http://localhost:5173. Ctrl-C stops everything."
-    wait -n "${pids[@]}"
 fi
+wait -n "${pids[@]}"
