@@ -1,0 +1,17 @@
+# The developer's window onto the dev server, for trying the app by hand
+# (#29). Kept out of the Cargo workspace, so `cargo test --workspace` and CI
+# never need WebKitGTK.
+[package]
+name = "mayordomo-window"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[workspace]
+
+[build-dependencies]
+tauri-build = { version = "2.8.1", features = [] }
+
+[dependencies]
+tauri = { version = "2.13.1", features = [] }

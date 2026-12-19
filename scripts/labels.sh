@@ -39,7 +39,7 @@ area:board|bfd4f2|Board meetings, the agenda, actas and point slips, activities 
 area:roster|bfd4f2|The church's places, regular services (horario), programs and their turns||crates/domain/src/roster.rs crates/domain/src/schedule.rs
 area:access|bfd4f2|Signing in through WorkOS, sessions, and who may do what||crates/domain/src/access.rs crates/server/src/access/mod.rs crates/server/src/access/sign_in.rs crates/server/src/access/workos.rs crates/server/migrations/0003_*
 area:server|bfd4f2|The HTTP API, the SQLite store, startup and the test harness||crates/server/src/api.rs crates/server/src/store.rs crates/server/src/main.rs crates/server/src/testing.rs crates/server/migrations/*
-area:web|bfd4f2|The SvelteKit front end||web/package.json web/bun.lock web/tsconfig.json web/vite.config.ts web/src/app.html web/src/style.css web/src/lib/* web/src/routes/*
+area:web|bfd4f2|The SvelteKit front end, and the window the developer tries it in||window/* web/package.json web/bun.lock web/tsconfig.json web/vite.config.ts web/src/app.html web/src/style.css web/src/lib/* web/src/routes/*
 area:docs|bfd4f2|The README and the contributor docs||README.md CONTRIBUTING.md AGENTS.md CLAUDE.md docs/*
 area:release|bfd4f2|CI, the Docker image, the workspace and dependency manifests, the repo's scripts||.github/* scripts/* Dockerfile .dockerignore Cargo.toml Cargo.lock .cargo/* crates/*/Cargo.toml
 

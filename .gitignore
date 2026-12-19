@@ -6,3 +6,5 @@ web/.svelte-kit/
 *.db-shm
 *.db-wal
 .claude/settings.local.json
+window/target/
+window/gen/
