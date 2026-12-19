@@ -5,7 +5,8 @@
 -->
 <script lang="ts">
   import { boardTodos } from "#lib/board.ts";
-  import { hasPlan, officeName, serving, touches } from "#lib/church.ts";
+  import { officeName, serving, touches } from "#lib/church.ts";
+  import { hasPlan } from "#lib/plan.ts";
   import EntryRow from "#lib/EntryRow.svelte";
   import { andList, churchYearSpan, today } from "#lib/format.ts";
   import MeetingView from "#lib/MeetingView.svelte";

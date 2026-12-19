@@ -1,7 +1,6 @@
 /** The church as it stands: who serves, and the votes behind it. */
 import type { Approval } from "#generated/Approval.ts";
 import type { Charge } from "#generated/Charge.ts";
-import type { Desk } from "#generated/Desk.ts";
 import type { Entry } from "#generated/Entry.ts";
 import type { May } from "#generated/May.ts";
 import type { Setup } from "#generated/Setup.ts";
@@ -22,18 +21,6 @@ export function serving(setup: Setup): Charge[] {
  */
 export function outsideDesks(me: Viewer, what: keyof May): boolean {
   return me.may[what] && !me.desks.some((d) => d.may[what]);
-}
-
-/**
- * The work a desk's Plan shows, one entry per permission a charge can carry:
- * the desk page loads and shows a block for each. A desk whose charge carries
- * none of them has no Plan tab.
- */
-export const PLAN_WORK = ["run_board", "record_votes"] as const satisfies readonly (keyof May)[];
-
-/** Whether a desk has a Plan, so its page opens there by default. */
-export function hasPlan(desk: Desk): boolean {
-  return PLAN_WORK.some((work) => desk.may[work]);
 }
 
 const bodyName = { church: "Voto de la iglesia", board: "Junta directiva" } as const;

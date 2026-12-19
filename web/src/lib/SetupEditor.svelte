@@ -1,5 +1,6 @@
 <!-- The editor for the first setup and for every later vote of the church, office by office, then a review by person. -->
 <script lang="ts">
+  import { untrack } from "svelte";
   import type { Change } from "#generated/Change.ts";
   import type { NewEntry } from "#generated/NewEntry.ts";
   import Action from "./Action.svelte";
@@ -46,7 +47,9 @@
     for (const office of used) if (!draft.rows.some((r) => r.office === office.id)) draft.rows.push({ key: nextKey++, office: office.id, name: "", email: "" });
   });
 
-  // What is typed in a card's rows is not its text, so the search adds it.
+  // What is typed in a card's rows is not its text, so the search adds it. It is
+  // read untracked: the cards are filtered again when the query changes, never
+  // while a row is being typed in, which would hide the row under the cursor.
   const rowsText = (office: string) => rowsOf(office).map((r) => `${r.name} ${r.email}`).join(" ");
 
   function addRow(office: string) {
@@ -85,6 +88,7 @@
     while (allOffices.some((o) => o.id === id)) id += "-2";
     draft.added.push({ id, name: title, board_member: newOffice.board });
     newOffice = { name: "", board: false };
+    filter = ""; // so the new office's card shows
   }
 
   function monthChanged() {
@@ -209,7 +213,7 @@
       {#each used as office (office.id)}
         {@const isNew = draft.added.some((o) => o.id === office.id)}
         {@const rows = rowsOf(office.id)}
-        <article class="office" {@attach matching(filter, rowsText(office.id))}>
+        <article class="office" {@attach matching(filter, untrack(() => rowsText(office.id)))}>
           <header>
             <h3>{office.name}{#if isNew}<span class="new">nuevo</span>{/if}</h3>
             <button type="button" class="link" onclick={() => notUsed(office.id)}>{isNew ? "Quitar" : "No se usa"}</button>

@@ -1,8 +1,5 @@
 import { redirect } from "@sveltejs/kit";
-import type { Entry } from "#generated/Entry.ts";
-import type { Meeting } from "#generated/Meeting.ts";
-import { read } from "#lib/api.ts";
-import { hasPlan } from "#lib/church.ts";
+import { hasPlan, PLAN_WORK, type PlanData, planWork, readHistory } from "#lib/plan.ts";
 import { signedIn } from "#lib/session.ts";
 import type { PageLoad } from "./$types";
 
@@ -14,9 +11,7 @@ export const load: PageLoad = async ({ parent, params, fetch }) => {
   if (!desk || !setup) redirect(307, "/");
   const asked = params.tab === "plan" || params.tab === "responsabilidades" || params.tab === "historial" ? params.tab : null;
   const tab: DeskTab = asked === "plan" && !hasPlan(desk) ? "responsabilidades" : (asked ?? (hasPlan(desk) ? "plan" : "responsabilidades"));
-  const [meetings, history] = await Promise.all([
-    tab === "plan" && desk.may.run_board ? read<Meeting[]>(fetch, "/api/meetings") : [],
-    tab === "historial" || (tab === "plan" && desk.may.record_votes) ? read<Entry[]>(fetch, "/api/setup/history") : [],
-  ]);
-  return { desk, setup, tab, meetings, history };
+  const reads = tab === "plan" ? planWork(desk).map((work) => PLAN_WORK[work](fetch)) : tab === "historial" ? [readHistory(fetch)] : [];
+  const data: PlanData = Object.assign({ meetings: [], history: [] }, ...(await Promise.all(reads)));
+  return { desk, setup, tab, ...data };
 };
