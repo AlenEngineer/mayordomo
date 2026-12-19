@@ -4,8 +4,9 @@ Each line is a rule a change must keep, and cites the issue it came from. The de
 reads this file; how a root cause's fix adds its line is CONTRIBUTING.md's "A root's fix".
 
 A line marked **(check)** is enforced in CI once the cited issue's fix lands. Until a line's
-issue is fixed, the code it describes may not exist yet, so the line covers only what a PR
-adds: no new copy of what the rule gives one owner, and nothing moved away from that owner.
+issue is fixed, the code it describes may not exist yet: a PR may follow the pattern the code
+uses today, but adds no second way to do the same thing and moves nothing away from an owner
+that exists.
 
 ## Web
 
