@@ -9,10 +9,8 @@
 
   let { meeting }: { meeting: Meeting } = $props();
   // svelte-ignore state_referenced_locally
-  let section = $state(meeting.sections[0]?.id ?? "");
-  let title = $state("");
-  let presenter = $state("");
-  let kind = $state<RequestKind>("accept_report");
+  const blank = { section: meeting.sections[0]?.id ?? "", title: "", presenter: "", kind: "accept_report" as RequestKind };
+  let { section, title, presenter, kind } = $state(blank);
 
   function submit(event: SubmitEvent) {
     event.preventDefault();
@@ -30,8 +28,7 @@
       plan: null,
     };
     void attempt(() => api(`/api/meetings/${meeting.id}/items`, "POST", item).then(() => {
-      title = "";
-      presenter = "";
+      ({ section, title, presenter, kind } = blank);
       return invalidateAll();
     }));
   }

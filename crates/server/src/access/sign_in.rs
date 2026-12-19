@@ -126,7 +126,7 @@ fn token() -> String {
 }
 
 /// Where the browser reached us: `X-Forwarded-Host` when a proxy sets it
-/// (web/dev.ts does), else `Host`. It names the callback WorkOS sends the
+/// (the dev server in web/vite.config.ts does), else `Host`. It names the callback WorkOS sends the
 /// browser back to, and decides `Secure`. Only localhost, 127.0.0.1 and
 /// [::1] are plain HTTP, where the dev servers run. Every other host is HTTPS.
 struct Origin {

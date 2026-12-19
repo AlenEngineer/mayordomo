@@ -24,9 +24,16 @@ export function outsideDesks(me: Viewer, what: keyof May): boolean {
   return me.may[what] && !me.desks.some((d) => d.may[what]);
 }
 
-/** Whether a desk has a Plan: work that its charge alone allows. */
+/**
+ * The work a desk's Plan shows, one entry per permission a charge can carry:
+ * the desk page loads and shows a block for each. A desk whose charge carries
+ * none of them has no Plan tab.
+ */
+export const PLAN_WORK = ["run_board", "record_votes"] as const satisfies readonly (keyof May)[];
+
+/** Whether a desk has a Plan, so its page opens there by default. */
 export function hasPlan(desk: Desk): boolean {
-  return desk.may.run_board || desk.may.record_votes;
+  return PLAN_WORK.some((work) => desk.may[work]);
 }
 
 const bodyName = { church: "Voto de la iglesia", board: "Junta directiva" } as const;

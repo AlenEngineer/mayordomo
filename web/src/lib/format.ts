@@ -67,6 +67,16 @@ export function fold(text: string): string {
   return text.normalize("NFD").replace(/\p{Diacritic}/gu, "").toLowerCase();
 }
 
+/**
+ * An attachment that hides an element unless the text it shows, with `extra`,
+ * holds `query`, accents and case ignored: a search finds what the reader sees.
+ */
+export function matching(query: string, extra = "") {
+  return (node: HTMLElement) => {
+    node.hidden = query !== "" && !fold(`${node.textContent} ${extra}`).includes(fold(query));
+  };
+}
+
 /** Storage that may be missing (private windows, blocked site data). */
 export const saved = {
   get<T>(key: string): T | null {

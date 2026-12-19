@@ -5,7 +5,7 @@
   let { todos }: { todos: Todo[] } = $props();
 </script>
 
-{#each todos as todo (todo.title + todo.detail)}
+{#each todos as todo, i (i)}
   <li>
     <div class="grow"><strong>{todo.title}</strong><div class="sub">{todo.detail}</div></div>
     {#if todo.action && "href" in todo.action}

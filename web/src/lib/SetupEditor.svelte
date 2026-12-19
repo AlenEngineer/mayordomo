@@ -5,7 +5,7 @@
   import Action from "./Action.svelte";
   import { api } from "./api";
   import { stampLines } from "./church";
-  import { MONTHS, andList, churchYearSpan, fold, monthName, saved } from "./format";
+  import { MONTHS, andList, churchYearSpan, matching, monthName, saved } from "./format";
   import Stamp from "./Stamp.svelte";
   import { DRAFT_KEY, type Base, type Draft, asOffice, freshDraft, knownPeople, refusal, slug, toChange, yearFor } from "./setup";
   import { notify } from "./toasts.svelte";
@@ -23,7 +23,8 @@
   });
 
   let nextKey = Math.max(0, ...draft.rows.map((r) => r.key)) + 1;
-  let focusKey = $state<number | null>(null);
+  // The row "+ Otra persona" just added, focused once when its input appears.
+  let focusKey: number | null = null;
   let filter = $state("");
   let reviewing = $state<Change | null>(null);
   let newOffice = $state({ name: "", board: false });
@@ -45,12 +46,8 @@
     for (const office of used) if (!draft.rows.some((r) => r.office === office.id)) draft.rows.push({ key: nextKey++, office: office.id, name: "", email: "" });
   });
 
-  function shown(office: string, name: string): boolean {
-    const q = fold(filter);
-    if (q === "") return true;
-    const text = [name, ...holdersOf(office).map((c) => `${c.holder.name} ${c.holder.email ?? ""}`), ...rowsOf(office).map((r) => `${r.name} ${r.email}`)].join(" ");
-    return fold(text).includes(q);
-  }
+  // What is typed in a card's rows is not its text, so the search adds it.
+  const rowsText = (office: string) => rowsOf(office).map((r) => `${r.name} ${r.email}`).join(" ");
 
   function addRow(office: string) {
     const key = nextKey++;
@@ -212,7 +209,7 @@
       {#each used as office (office.id)}
         {@const isNew = draft.added.some((o) => o.id === office.id)}
         {@const rows = rowsOf(office.id)}
-        <article class="office" hidden={!shown(office.id, office.name)}>
+        <article class="office" {@attach matching(filter, rowsText(office.id))}>
           <header>
             <h3>{office.name}{#if isNew}<span class="new">nuevo</span>{/if}</h3>
             <button type="button" class="link" onclick={() => notUsed(office.id)}>{isNew ? "Quitar" : "No se usa"}</button>
@@ -235,7 +232,9 @@
                   autocomplete="off"
                   aria-label="Nombre"
                   {@attach (node) => {
-                    if (row.key === focusKey) node.focus();
+                    if (row.key !== focusKey) return;
+                    node.focus();
+                    focusKey = null;
                   }}
                 />
                 <input bind:value={row.email} type="email" placeholder="Correo" autocomplete="off" aria-label="Correo" />
@@ -280,7 +279,7 @@
     {#if churchChanges.length > 0}
       <section>
         <h2>La iglesia</h2>
-        <ul class="rows">{#each churchChanges as line (line)}<li>{line}</li>{/each}</ul>
+        <ul class="rows">{#each churchChanges as line, i (i)}<li>{line}</li>{/each}</ul>
       </section>
     {/if}
     {#if elected.length > 0}
@@ -288,7 +287,7 @@
         <h2>Elegidos ({elected.length} {elected.length === 1 ? "persona" : "personas"})</h2>
         <p class="muted">Por {term}.</p>
         <ul class="rows">
-          {#each elected as person (person.email ?? person.name)}
+          {#each elected as person, i (i)}
             <li>
               <div class="grow">
                 <strong>{person.name}</strong>
