@@ -1,15 +1,18 @@
 {
+  "extends": "$app/tsconfig",
   "compilerOptions": {
-    "target": "ESNext",
-    "module": "Preserve",
-    "moduleResolution": "bundler",
-    "lib": ["ESNext", "DOM"],
-    "types": ["bun"],
     "strict": true,
     "noUncheckedIndexedAccess": true,
     "verbatimModuleSyntax": true,
-    "noEmit": true,
     "skipLibCheck": true
   },
-  "include": ["*.ts", "src"]
+  "include": [
+    "src",
+    "vite.config.ts"
+  ],
+  "contentMappers": [
+    {
+      "package": "@sveltejs/ts-content-mapper"
+    }
+  ]
 }
