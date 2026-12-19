@@ -18,6 +18,6 @@ them. Each is a `type:root` issue, labelled `scheduled` once it is listed here.
 11. #64 No script rejects an argument it doesn't know (score 1; #49)
 12. #65 A kind-based area (manifests) is listed by path, so a new manifest lands by directory (score 1; #51)
 13. #66 The README restates dev.sh's behaviour; the fix commit updated only the script (score 1; #52)
-14. #67 The scripts need bash 4.0–5.1 and Linux; nothing states it and CI can't see below it (score 1; #53)
+14. #67 The scripts need bash 5.1 or later; nothing states it and CI can't see below it (score 1; #53)
 15. #68 "Worse than main" is applied to structure inconsistently, and must-fix fixes create new findings (process, PRs #30 and #46; why #33, #43, #45, #52 and #53 were filed, not fixed)
 16. #69 A rewrite scoped to "same pages" carried main's copies and filed them (process, PR #30; why #35, #36, #37, #39 and #44 were carried)

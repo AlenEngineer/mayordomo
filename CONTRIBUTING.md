@@ -124,11 +124,12 @@ aren't must-fixes are collected, and fixed at the cause several of them share.
    findings, then to the older issue. Roots with no scored finding (usually `cause:process`,
    found from how the work went) rank after every scored root, the one seen in more PRs
    first, then the older issue.
-4. **A root's fix** is an ordinary PR, and it makes the class fail a check: a compiler or
-   linter rule, a type, a test or a CI grep that would fail the next time the cause appears,
-   added in the same PR and run by CI. Where no check can express it, the PR adds the rule as
-   one line to [docs/DESIGN.md](docs/DESIGN.md), which the design review reads. Before its
-   issue is closed, the fixer checks each finding on its checklist against `main`.
+4. **A root's fix** is an ordinary PR. It writes the rule that keeps the class away as one
+   line in [docs/DESIGN.md](docs/DESIGN.md), which the design review reads, and where a check
+   can express the rule (a compiler or linter rule, a type, a test or a CI grep that fails
+   the next time the cause appears) it adds that check to CI in the same PR and marks the
+   line **(check)**. Before its issue is closed, the fixer checks each finding on its
+   checklist against `main`.
 5. **Working a finding on its own.** Nobody fixes a finding issue directly unless it has the
    worst severity, `sev:church`, and `reach:normal`. Every other finding waits for its
    root.

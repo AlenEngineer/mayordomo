@@ -1,20 +1,21 @@
 # Design rules
 
-Each line is a rule a change must keep. The design review reads this file (CONTRIBUTING.md,
-review step), and a root cause's fix adds its line here when no check can enforce it
-(CONTRIBUTING.md, "A root's fix"). A line marked **(check)** is enforced in CI once the fix of
-the issue it cites lands; until then the review holds it. Each line cites the issue it came
-from.
+Each line is a rule a change must keep, and cites the issue it came from. The design review
+reads this file; how a root cause's fix adds its line is CONTRIBUTING.md's "A root's fix".
+
+A line marked **(check)** is enforced in CI once the cited issue's fix lands. Until a line's
+issue is fixed, the code it describes may not exist yet, so the line covers only what a PR
+adds: no new copy of what the rule gives one owner, and nothing moved away from that owner.
 
 ## Web
 
-- An `/api` endpoint's path, method and success toast live in `lib/endpoints.ts`; nothing else
-  names `/api/`. **(check)** [#54]
+- An `/api` endpoint's path, method and success toast live in `web/src/lib/endpoints.ts`;
+  nothing else names `/api/`. **(check)** [#54]
 - Facts derived from the setup (who is the same person, who cannot sign in, the to-dos) are
-  named functions in `lib/church.ts`; views and routes only render them. [#55]
+  named functions in `web/src/lib/church.ts`; views and routes only render them. [#55]
 - Every write the viewer triggers, from a button or a form, goes through one pending guard.
   **(check)** [#56]
-- "Signed in" is owned by `routes/(app)/+layout.ts`, which returns `me: Viewer`; a page
+- "Signed in" is owned by `web/src/routes/(app)/+layout.ts`, which returns `me: Viewer`; a page
   declares its own layout facts (such as its width) in its `load`. **(check)** [#57]
 - A type with a runtime list or default is derived from that value (`as const`,
   `const x: T = …`), never written beside it. **(check)** [#58]
@@ -28,9 +29,9 @@ from.
 
 ## Server
 
-- The server's only way to fail a request is `ApiError`: no `unwrap`, `expect`, `panic!`,
-  `unreachable!` or `todo!` outside tests, except under an `#[expect]` whose reason names the
-  invariant. **(check)** [#70]
+- Rust code outside tests has no `unwrap`, `expect`, `panic!`, `unreachable!`, `todo!` or
+  `unimplemented!`, except under an `#[expect]` whose reason names the invariant, so
+  `ApiError` stays the server's only way to fail a request. **(check)** [#70]
 - A test's scratch files come from a guard that removes them on drop, never from
   `std::env::temp_dir()` directly. **(check)** [#63]
 
@@ -40,7 +41,7 @@ from.
   output) and its settings from one exported variable, never from a copy. **(check, for the
   ports)** [#60]
 - A script rejects an argument it doesn't know, with its usage and exit 2. [#64]
-- The scripts need Linux and bash 5.1 or later, and each refuses a lower bash in its first
+- The scripts need bash 5.1 or later, and each refuses a lower bash in its first
   lines. **(check)** [#67]
 - An area defined by a kind of file is written as a pattern for that kind, not a list of
   where such files are. **(check)** [#65]
