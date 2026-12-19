@@ -52,7 +52,7 @@ area:release|bfd4f2|CI, the Docker image, the workspace and dependency manifests
 # The severity: findings, who is hurt. Worst first, which is how they score
 # (CONTRIBUTING.md, "Findings and root causes", step 3). The finding form's
 # dropdown copies these lines, checked by scripts/check-labels.sh.
-sev:church|b60205|Can record a wrong vote, lose or corrupt the setup or an acta, or let someone do what their charge doesn't allow
+sev:church|b60205|Records a wrong vote, loses the setup or an acta, or lets someone do what their charge doesn't allow
 sev:officer|d93f0b|Misleads an officer, or blocks what their charge lets them do
 sev:dev|fef2c0|Code shape, docs, tests: only a developer notices
 
@@ -61,7 +61,7 @@ sev:dev|fef2c0|Code shape, docs, tests: only a developer notices
 # dropdown copies these lines but reach:contrived (CONTRIBUTING.md, "Findings
 # and root causes", step 1); checked by scripts/check-labels.sh.
 reach:normal|0052cc|Whoever the severity names (an officer, or a developer) hits it doing their job
-reach:unusual|5ebeff|Real but uncommon: an odd vote, two officers editing at once, a church year that starts mid-year, a mistyped date
+reach:unusual|5ebeff|Real but uncommon: an odd vote, two officers editing at once, a mid-year church year, a typo
 reach:contrived|ededed|Only constructed inputs reach it, like year 99999 or two votes in the same millisecond
 
 # The kind of cause: root causes, one each.
