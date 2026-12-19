@@ -20,7 +20,7 @@ body:
     id: fix
     attributes:
       label: The fix at the root
-      description: What removes the class, sized to the root's score (or the proportional intermediate fix when the deepest one isn't worth it).
+      description: What removes the class, sized to the root's score (or the proportional intermediate fix when the deepest one isn't worth it), and the check that fails the next time the class appears (a linter rule, a type, a test, a CI grep), or the one line it adds to docs/DESIGN.md where no check can.
     validations:
       required: true
   - type: textarea
