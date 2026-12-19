@@ -24,8 +24,8 @@ order, and say what each place said:
    decided against, each closed with its reason; `gh pr list --state merged --search "<words>"`,
    and `gh pr view N --comments` for a PR's reviews.
 4. [README.md](README.md): how it behaves, the API it promises, how the code is laid out
-   (Layout) and how a new kind of work is added (Extending). There is no separate design
-   document yet.
+   (Layout) and how a new kind of work is added (Extending). The rules a change must keep
+   are in [docs/DESIGN.md](docs/DESIGN.md).
 5. `git log -S "<text>"` and `git blame`: when and why the code became what it is.
 6. `type:root` issues, open and closed: the structural causes already known
    (`gh issue list --state all --label type:root`).

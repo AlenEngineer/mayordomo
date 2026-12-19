@@ -65,7 +65,7 @@ below with the `ship` skill.
    covers runs it again or lists it as not checked.
 4. **Two reviews by two different agents, neither the PR's author**, posted on the PR:
    behaviour (the branch's server and web app run locally against a fresh `mayordomo.db` and WorkOS staging, beside `main`'s, trying to break what the PR claims) and design (the
-   `design-reviewer` agent, against the questions in the design-reviewer agent and the README's Layout and Extending sections). Each reviewer reads the PR's description
+   `design-reviewer` agent, against [docs/DESIGN.md](docs/DESIGN.md), the questions in the design-reviewer agent and the README's Layout and Extending sections). Each reviewer reads the PR's description
    and every comment on it. It writes each finding's scenario: who is hurt, as a severity, and
    how it is reached in use, as a reach (both in `scripts/labels.sh`), with what someone is
    doing when it happens. And it sorts its findings so:
@@ -124,8 +124,12 @@ aren't must-fixes are collected, and fixed at the cause several of them share.
    findings, then to the older issue. Roots with no scored finding (usually `cause:process`,
    found from how the work went) rank after every scored root, the one seen in more PRs
    first, then the older issue.
-4. **A root's fix** is an ordinary PR. Before its issue is closed, the fixer checks each
-   finding on its checklist against `main`.
+4. **A root's fix** is an ordinary PR. It writes the rule that keeps the class away as one
+   line in [docs/DESIGN.md](docs/DESIGN.md), which the design review reads, and where a check
+   can express the rule (a compiler or linter rule, a type, a test or a CI grep that fails
+   the next time the cause appears) it adds that check to CI in the same PR and marks the
+   line **(check)**. Before its issue is closed, the fixer checks each finding on its
+   checklist against `main`.
 5. **Working a finding on its own.** Nobody fixes a finding issue directly unless it has the
    worst severity, `sev:church`, and `reach:normal`. Every other finding waits for its
    root.
