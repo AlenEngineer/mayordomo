@@ -1,0 +1,16 @@
+<!doctype html>
+<html lang="es">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Mayordomo</title>
+    <script>
+      // Links from before the page used paths, such as #/cargo/3, open their page: the router reads the path, so it is rewritten first.
+      if (location.hash.startsWith("#/")) history.replaceState(null, "", location.hash.slice(1));
+    </script>
+    %sveltekit.head%
+  </head>
+  <body>
+    <div id="app" style="display: contents">%sveltekit.body%</div>
+  </body>
+</html>

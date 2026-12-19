@@ -20,6 +20,9 @@ jobs:
         run: cargo test --workspace
       - name: Generated TypeScript types match the Rust domain
         run: git diff --exit-code -- web/src/generated && test -z "$(git ls-files --others --exclude-standard web/src/generated)"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
       - uses: oven-sh/setup-bun@v2
       - run: bun install --frozen-lockfile
         working-directory: web

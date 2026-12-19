@@ -92,11 +92,15 @@ mod tests {
 
     #[tokio::test]
     async fn an_unknown_api_path_is_not_found_and_any_other_path_is_the_page() {
-        let router = with_page(TestApp::unseeded().await.router(), concat!(env!("CARGO_MANIFEST_DIR"), "/../../web"));
+        let dir = std::env::temp_dir().join(format!("mayordomo-page-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("index.html"), "<title>Mayordomo</title>").unwrap();
+        let router = with_page(TestApp::unseeded().await.router(), dir.to_str().unwrap());
         assert_eq!(get(&router, "/api/no-such-thing").await, (StatusCode::NOT_FOUND, r#"{"error":"not found"}"#.to_owned()));
         let (status, page) = get(&router, "/juntas/1").await;
         assert_eq!(status, StatusCode::OK);
         assert!(page.contains("<title>Mayordomo</title>"), "{page}");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

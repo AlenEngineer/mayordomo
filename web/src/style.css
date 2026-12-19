@@ -139,26 +139,22 @@ ol {
 .account {
   position: relative;
 }
-.account summary {
-  list-style: none;
+.account .trigger {
   display: grid;
   place-items: center;
   width: 44px;
   height: 44px;
+  padding: 0;
   border-radius: 50%;
   border: 1.5px solid var(--ink);
   background: var(--sheet);
+  color: var(--ink);
   font-weight: 700;
   font-size: 15px;
   cursor: pointer;
 }
-.account summary::-webkit-details-marker {
-  display: none;
-}
+/* Bits UI places the menu below its trigger, and keeps it on screen. */
 .account .menu {
-  position: absolute;
-  right: 0;
-  top: 52px;
   z-index: 20;
   min-width: 15rem;
   max-width: calc(100vw - 2rem);
@@ -167,6 +163,20 @@ ol {
   border: 1px solid var(--rule);
   border-radius: 2px;
   box-shadow: 0 8px 24px rgb(0 0 0 / 0.14);
+}
+/* "Salir" is a menu item, drawn like a link button and highlighted for the keyboard. */
+.account .menu [role="menuitem"] {
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+  color: var(--ink-soft);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  cursor: pointer;
+}
+.account .menu [role="menuitem"][data-highlighted] {
+  color: var(--stamp);
+  outline: none;
 }
 .account .menu p {
   overflow-wrap: anywhere;

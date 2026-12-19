@@ -1,4 +1,6 @@
-FROM oven/bun:1 AS web
+# The web tools run on Node: TypeScript 7's checker does not run under Bun alone. Bun installs the packages.
+FROM node:24-slim AS web
+COPY --from=oven/bun:1 /usr/local/bin/bun /usr/local/bin/bun
 WORKDIR /src
 COPY web web
 WORKDIR /src/web

@@ -84,15 +84,17 @@ Open the app at `localhost`, not `127.0.0.1`, because WorkOS knows only the orig
 
 - `crates/domain` holds the types and is the single source of truth for every shape. `catalog` applies the layers into one catalog of offices and agenda sections. `setup` replays the church's history over the manual and decides which votes it accepts. `Charge`, `Term` and `Responsibility` describe what the user holds. `access` decides what a person signed in may do, from the charges they hold that serve today. `agenda` has `Meeting` and `AgendaItem`.
 - `crates/server` keeps the church's setup history, board meetings and their items, and the sessions of those signed in, in SQLite (`crates/server/migrations`). It serves the HTTP API (axum) under `/api`. Its `access` module signs people in and is the only way a route reaches the church's data.
-- `web` is the Bun and TypeScript front end. `web/src/generated` is exported from `crates/domain` by `cargo test`. Never edit it by hand.
+- `web` is the front end, in SvelteKit with Bits UI, built by Vite into the static page `web/dist`. Each page is a route in `web/src/routes`, and what pages share is in `web/src/lib`. `web/src/generated` is exported from `crates/domain` by `cargo test`. Never edit it by hand.
 
 ## Develop
 
 ```sh
 export WORKOS_CLIENT_ID=client_… WORKOS_API_KEY=sk_test_… MAYORDOMO_DEVELOPER_EMAIL=you@example.org
 cargo run -p server                                  # API on localhost:3000, data in ./mayordomo.db
-cd web && bun install && bun run dev                 # open http://localhost:5173, which proxies /api
+cd web && bun install && bun run dev                 # open http://localhost:5173, which proxies /api to API_URL (default localhost:3000)
 ```
+
+The web tools need Bun and Node 24: Bun installs the packages and runs the scripts, and the scripts run on Node, because TypeScript 7's checker does not run under Bun alone.
 
 The two WorkOS values come from the staging environment. `cargo test` needs none of them, because the tests sign in against a stand-in for WorkOS.
 
