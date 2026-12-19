@@ -1,0 +1,142 @@
+# Contributing
+
+This file is the one place the rules for changes, issues and releases are written; the other
+docs and the agents' skills point here. Whether an idea is already planned, decided or turned
+down: [AGENTS.md](AGENTS.md#where-to-look) lists where each answer is, in the order to look.
+
+## Issues and labels
+
+Every issue has one type: `type:bug` (it doesn't do what the docs or the code say),
+`type:feature` (something new), `type:finding` (noticed by a review or an agent, and not a
+must-fix) or `type:root` (a root cause found by five whys). The issue forms set it. Findings
+and root causes also get an area, and findings a severity and a reach. `scripts/labels.sh` is
+the one list of labels and what each means, severities and reaches worst first: read them
+there, change them there, then run it.
+
+An idea or feature decided against is closed as not planned with a one-line reason and the
+`wontfix` label, never silently, so whoever has it next finds the answer.
+
+| To see | Run |
+|---|---|
+| Issues with no type yet | `gh issue list --search '-label:"type:bug" -label:"type:feature" -label:"type:finding" -label:"type:root"'` |
+| Bugs, features | `gh issue list --label type:bug`, `gh issue list --label type:feature` |
+| Findings waiting for five whys | `gh issue list --label needs-5whys` |
+| Root causes not ranked yet | `gh issue list --label type:root --search '-label:scheduled'` |
+| Root causes ranked (in the order of the [roadmap](docs/ROADMAP.md#root-causes)) | `gh issue list --label type:root --label scheduled` |
+| Findings closed into a root cause (each root's own are on its checklist) | `gh issue list --state closed --label rooted` |
+| Ideas decided against | `gh issue list --state closed --label wontfix` |
+| Findings closed as not reachable in use | `gh issue list --state closed --label reach:contrived` |
+
+### Areas and scopes
+
+The areas are also the scopes. Each `area:` line in `scripts/labels.sh` gives what the area
+covers and the paths it lives in, so the one list says both. An area is a concern, not always
+a directory: two areas' paths can overlap, and a change can fall in two.
+
+- A commit's [Conventional Commits](https://www.conventionalcommits.org/) scope and a branch's
+  topic start with an area's name: `fix(<area>): …`, `fix/<area>-<topic>`. A change in two
+  areas takes the one it is about. `git diff --name-only origin/main... | scripts/areas.sh`
+  names the areas its paths fall in.
+- Each PR gets the `area:` labels of the paths it touches, from the same list, by
+  `.github/workflows/areas.yml`. It only adds; a wrong one is taken off by hand. No check
+  fails on an area or a scope.
+- A new file or directory, or a moved one, goes into an area's paths in the same PR, or onto
+  the unmapped list in `scripts/labels.sh` with the reason it is in no area:
+  `scripts/check-labels.sh` fails on a tracked file that is in neither, and on a path that
+  matches no file.
+
+## How a change gets merged
+
+One request is one PR, squash-merged. `main` takes no direct pushes: a ruleset requires a PR
+with the `check` job of `.github/workflows/ci.yml` passing. Agents run the whole sequence
+below with the `ship` skill.
+
+1. **Order.** Nothing comes first; say in the PR if the work depends on another PR.
+2. **Check locally what you touched**: `cargo test --workspace` (or `-p domain` / `-p server` for one crate) after any Rust change; it also regenerates `web/src/generated`, which is committed with the change. After a web change, `bun run typecheck` and `bun run build` in `web`. After a change to `scripts/` or `.github/`, `scripts/check-labels.sh` and `shellcheck scripts/*.sh`. CI's `check` job runs the Rust tests, checks that `web/src/generated` matches the domain, runs the web typecheck and build, `scripts/check-labels.sh` and shellcheck. It does not run `cargo fmt` or clippy (the code isn't formatted yet), does not build the Docker image, and never talks to a real WorkOS: the tests sign in against a stand-in.
+3. **Open the PR** from the template (`.github/pull_request_template.md`). The title is one
+   line a user would understand, because the release notes are written from the titles. A
+   user-visible change updates the README in the same PR.
+
+   Verification holds results, not promises, before the reviews start, so the reviews read
+   them. A run still going waits, or Verification lists it as not checked. Each result is in
+   Verification itself, or in a comment it links, as the numbers or log lines that show it
+   and the commit it ran on, not only a path on one machine. A run another thread or agent
+   owns counts only once its result is there. A later commit that touches what a result
+   covers runs it again or lists it as not checked.
+4. **Two reviews by two different agents, neither the PR's author**, posted on the PR:
+   behaviour (the branch's server and web app run locally against a fresh `mayordomo.db` and WorkOS staging, beside `main`'s, trying to break what the PR claims) and design (the
+   `design-reviewer` agent, against the questions in the design-reviewer agent and the README's Layout and Extending sections). Each reviewer reads the PR's description
+   and every comment on it. It writes each finding's scenario: who is hurt, as a severity, and
+   how it is reached in use, as a reach (both in `scripts/labels.sh`), with what someone is
+   doing when it happens. And it sorts its findings so:
+   - **About the PR**: a line it adds or changes, its title or description, or a behaviour it
+     claims or changes, even when an older bug is what breaks it.
+   - **Must-fix**: a finding about the PR where the PR breaks or doesn't deliver what it
+     claims, makes anything worse than on `main` (a regression it introduces, however small),
+     or can lose a user's data or work. It is fixed on the PR as new commits, at its cause:
+     the rule it breaks, on every path that reaches it, not only the case the review saw. Or
+     it is shown wrong in a PR comment. One that needs the owner's call goes to the owner,
+     and their answer is posted on the PR.
+   - **Every other finding**, about the PR or not, is never fixed on the PR. It is filed as
+     [Findings and root causes](#findings-and-root-causes) says, and listed in the PR's
+     Findings line.
+   - **Rounds.** Round 1 reviews the whole PR. When a round has must-fixes, both reviews run
+     again once they are dealt with. From round 2 a review checks that each earlier finding
+     was dealt with, reviews the lines changed since the last round, and raises any must-fix
+     it sees in the PR; nothing else.
+
+   A pushed branch is never rebased or force-pushed; bring `main` in with a merge commit.
+5. **Merge** with a squash once CI is green and a round of both reviews has no must-fix. No
+   one else has to approve it. The owner can say "hold" on any PR, and then it waits. Just
+   before the merge, read the description once more: it promises nothing still to come. Then
+   whoever merges (for agents, the `ship` flow) fills in the end of its Reviews section: how
+   many rounds the reviews took, the time from opened to merged, and the finding issues
+   filed. It becomes the merged commit's message, so a later five-whys pass can measure
+   whether rounds converge.
+
+## Findings and root causes
+
+A finding fixed where it was seen tends to come back somewhere else. So the findings that
+aren't must-fixes are collected, and fixed at the cause several of them share.
+
+1. **One issue per finding.** Search the open issues first: a duplicate gets a comment there.
+   Otherwise file it with the finding form: `type:finding`, `needs-5whys`, an area, a severity
+   and a reach, and a body that names the PR it came from, where it was seen, how to see it
+   and its scenario. A `reach:contrived` finding, one only constructed inputs reach, is not
+   filed: the PR's Findings line lists it as "contrived, not filed". Agents use the
+   `file-finding` skill.
+2. **Five whys** run over every open `needs-5whys` issue when ten or more are open, and
+   before each release (agents: the `root-causes` skill). First a triage gives each of them
+   a reach label, if it has none. A `reach:contrived` one is closed as not planned with
+   "Not reachable in use: <why>.", keeping its reach label and not `wontfix` (that is for
+   ideas decided against), and goes no further. Each root cause becomes a `type:root` issue,
+   or a checkbox on an open one with the same cause, with an area and one `cause:` label
+   (`scripts/labels.sh` says what each means). Its body holds the chain, the fix at the root,
+   a small first step, and a checklist of the findings it explains. Each finding is then
+   closed as a duplicate of its root, with the `rooted` label, or closed with the reason it
+   doesn't hold on `main`.
+3. **Ranking.** Root causes are ranked in the [roadmap](docs/ROADMAP.md#root-causes), and labelled `scheduled`
+   once there; the first is next. A finding scores its severity's points times its reach's
+   weight. The worst severity scores as many points as there are levels, the least 1 (3, 2
+   and 1 for three). The weights are 2 for `reach:normal`, 1 for `reach:unusual` and 0 for
+   `reach:contrived`. A root's score is the sum over its findings, and the higher score ranks
+   first. A tie goes to the root with the most severe finding, then to the one with more
+   findings, then to the older issue. Roots with no scored finding (usually `cause:process`,
+   found from how the work went) rank after every scored root, the one seen in more PRs
+   first, then the older issue.
+4. **A root's fix** is an ordinary PR. Before its issue is closed, the fixer checks each
+   finding on its checklist against `main`.
+5. **Working a finding on its own.** Nobody fixes a finding issue directly unless it has the
+   worst severity, `sev:church`, and `reach:normal`. Every other finding waits for its
+   root.
+
+## Releases
+
+Each release fixes at least one root cause: a `type:root` issue closed as completed since the
+last tag. A release that can't wait for one gives its reason, written where the root causes
+would have been. Nothing checks it yet: whoever releases looks with `gh issue list --state closed --label type:root`.
+
+Before a release, run the [five whys](#findings-and-root-causes) over the open findings. Draft
+its notes with `scripts/changelog-draft.sh`, which lists the PRs merged since the last tag, and
+rewrite the list for users: a short paragraph on what matters, then Added, Changed, Fixed, and
+anything breaking in bold. There is no release process yet: the hosted church runs the Docker image built from `main`.

@@ -1,17 +1,23 @@
-name: ci
+name: CI
+
 on:
   push:
     branches: [main]
   pull_request:
 
+env:
+  CARGO_TERM_COLOR: always
+
 jobs:
-  pruebas:
+  check:
+    name: check
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test --workspace
+      - name: Test
+        run: cargo test --workspace
       - name: Generated TypeScript types match the Rust domain
         run: git diff --exit-code -- web/src/generated && test -z "$(git ls-files --others --exclude-standard web/src/generated)"
       - uses: oven-sh/setup-bun@v2
@@ -21,3 +27,7 @@ jobs:
         working-directory: web
       - run: bun run build
         working-directory: web
+      - name: Labels, issue forms and areas agree
+        run: scripts/check-labels.sh
+      - name: Shellcheck
+        run: shellcheck scripts/*.sh
