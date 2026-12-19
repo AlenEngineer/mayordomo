@@ -84,15 +84,23 @@ Open the app at `localhost`, not `127.0.0.1`, because WorkOS knows only the orig
 
 - `crates/domain` holds the types and is the single source of truth for every shape. `catalog` applies the layers into one catalog of offices and agenda sections. `setup` replays the church's history over the manual and decides which votes it accepts. `Charge`, `Term` and `Responsibility` describe what the user holds. `access` decides what a person signed in may do, from the charges they hold that serve today. `agenda` has `Meeting` and `AgendaItem`.
 - `crates/server` keeps the church's setup history, board meetings and their items, and the sessions of those signed in, in SQLite (`crates/server/migrations`). It serves the HTTP API (axum) under `/api`. Its `access` module signs people in and is the only way a route reaches the church's data.
-- `web` is the front end, in SvelteKit with Bits UI, built by Vite into the static page `web/dist`. Each page is a route in `web/src/routes`, and what pages share is in `web/src/lib`. `web/src/generated` is exported from `crates/domain` by `cargo test`. Never edit it by hand.
+- `web` is the front end, in SvelteKit with Bits UI, built by Vite into the static page `web/dist`. Each page is a route in `web/src/routes`, and what pages share is in `web/src/lib`. `window` is the developer's Tauri window onto the web dev server, for trying the app by hand; it is never shipped. `web/src/generated` is exported from `crates/domain` by `cargo test`. Never edit it by hand.
 
 ## Develop
 
 ```sh
 export WORKOS_CLIENT_ID=client_… WORKOS_API_KEY=sk_test_… MAYORDOMO_DEVELOPER_EMAIL=you@example.org
+scripts/dev.sh                                       # the API, the web dev server and a window on it; closing the window stops all three
+```
+
+`scripts/dev.sh --no-window` leaves the window out, for a browser at `http://localhost:5173`. To run the two servers by hand instead:
+
+```sh
 cargo run -p server                                  # API on localhost:3000, data in ./mayordomo.db
 cd web && bun install && bun run dev                 # open http://localhost:5173, which proxies /api to API_URL (default localhost:3000)
 ```
+
+The window is a Tauri v2 shell in `window/` that opens the dev server's own address, so sign-in works in it as in a browser. It needs WebKitGTK 4.1 (`webkit2gtk-4.1`). It is outside the Cargo workspace, so `cargo test` and CI never build it.
 
 The web tools need Bun and Node 24: Bun installs the packages and runs the scripts, and the scripts run on Node, because TypeScript 7's checker does not run under Bun alone.
 
