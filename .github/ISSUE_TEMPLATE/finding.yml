@@ -54,7 +54,7 @@ body:
       label: Severity
       description: What each level means is in scripts/labels.sh. Its label is added when the issue is triaged.
       options:
-        - "sev:church: can record a wrong vote, lose or corrupt the setup or an acta, or let someone do what their charge doesn't allow"
+        - "sev:church: records a wrong vote, loses the setup or an acta, or lets someone do what their charge doesn't allow"
         - "sev:officer: misleads an officer, or blocks what their charge lets them do"
         - "sev:dev: code shape, docs, tests: only a developer notices"
     validations:
@@ -68,7 +68,7 @@ body:
         triaged.
       options:
         - "reach:normal: whoever the severity names (an officer, or a developer) hits it doing their job"
-        - "reach:unusual: real but uncommon: an odd vote, two officers editing at once, a church year that starts mid-year, a mistyped date"
+        - "reach:unusual: real but uncommon: an odd vote, two officers editing at once, a mid-year church year, a typo"
     validations:
       required: true
   - type: dropdown

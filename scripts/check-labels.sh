@@ -67,6 +67,16 @@ same "root.yml's area" "$want_area" "$(options root.yml area)"
 [[ -n $want_sev && -n $want_reach && -n $want_area && -n $want_cause ]] ||
     { echo "scripts/labels.sh has no sev:, reach:, area: or cause: lines" >&2; fails=1; }
 
+# GitHub refuses a label description over 100 characters, so labels.sh
+# would stop partway.
+while IFS='|' read -r name _ description _; do
+    [[ -z $name || $name == '#'* ]] && continue
+    if ((${#description} > 100)); then
+        echo "$name's description is ${#description} characters; GitHub takes at most 100" >&2
+        fails=1
+    fi
+done < <(sed -n "/^list=\$(cat <<'LABELS'/,/^LABELS/p" scripts/labels.sh | sed '1d;$d')
+
 # Each area's paths, the fifth field, and the unmapped patterns
 # ("# unmapped: <pattern>: <why>"): an area has at least one path, and each
 # pattern matches a file.
