@@ -63,7 +63,10 @@
     if (known && !row.email) row.email = known;
   }
 
+  // Main redrew the editor, with an empty search, whenever the offices in use
+  // changed; clearing the query keeps an office that comes or goes in sight.
   function notUsed(office: string) {
+    filter = "";
     if (draft.added.some((o) => o.id === office)) {
       draft.added = draft.added.filter((o) => o.id !== office);
       draft.rows = draft.rows.filter((r) => r.office !== office);
@@ -72,6 +75,7 @@
   }
 
   function use(office: string) {
+    filter = "";
     if (draft.hide.includes(office)) draft.hide = draft.hide.filter((id) => id !== office);
     else draft.restore.push(office);
   }
@@ -88,7 +92,7 @@
     while (allOffices.some((o) => o.id === id)) id += "-2";
     draft.added.push({ id, name: title, board_member: newOffice.board });
     newOffice = { name: "", board: false };
-    filter = ""; // so the new office's card shows
+    filter = "";
   }
 
   function monthChanged() {
